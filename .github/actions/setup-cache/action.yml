@@ -21,13 +21,8 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Build cf-nix-cache CLI
-      shell: bash
-      run: |
-        flake="$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)"
-        nix build --out-link "$RUNNER_TEMP/cf-nix-cache" "path:$flake#cf-nix-cache"
-        echo "$RUNNER_TEMP/cf-nix-cache/bin" >> "$GITHUB_PATH"
-
+    # Plain curl, so Nix can use the cache before the CLI exists: the CLI itself is then
+    # substituted from the cache (every run pushes it) instead of compiled from source.
     - name: Log in with GitHub OIDC and configure Nix
       shell: bash
       env:
@@ -36,6 +31,7 @@ runs:
         SCOPE: ${{ inputs.scope }}
         EVENT: ${{ github.event_name }}
       run: |
+        set -euo pipefail
         if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
           echo "::error::cf-nix-cache needs 'permissions: id-token: write' on the job or workflow"
           exit 1
@@ -43,17 +39,36 @@ runs:
         if [ "$SCOPE" = auto ]; then
           case "$EVENT" in pull_request*) SCOPE=read ;; *) SCOPE=push ;; esac
         fi
-        state="$RUNNER_TEMP/cf-nix-cache-state"
+        case "$SCOPE" in push) scopes='["read","push"]' ;; *) scopes='["read"]' ;; esac
+        url="${CF_NIX_CACHE_URL%/}"
+        origin="$(sed -E 's#^(https?://[^/]+).*#\1#' <<<"$url")"
+        host="$(sed -E 's#^https?://([^/:]+).*#\1#' <<<"$url")"
+        jwt="$(curl -sSf --retry 3 --get --data-urlencode "audience=$origin" \
+          -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL" | jq -r .value)"
+        token="$(jq -n --arg t "$jwt" --argjson s "$scopes" '{token: $t, scopes: $s}' |
+          curl -sSf --retry 3 -X POST -H 'content-type: application/json' --data-binary @- "$url/api/v1/auth/github-oidc" |
+          jq -r .token)"
+        echo "::add-mask::$token"
         netrc="$RUNNER_TEMP/cf-nix-cache.netrc"
+        (umask 077 && printf 'machine %s login cf-nix-cache password %s\n' "$host" "$token" >"$netrc")
         {
-          echo "CF_NIX_CACHE_URL=$CF_NIX_CACHE_URL"
-          echo "CF_NIX_CACHE_STATE_DIR=$state"
-        } >> "$GITHUB_ENV"
-        export CF_NIX_CACHE_STATE_DIR="$state"
-        "$RUNNER_TEMP/cf-nix-cache/bin/cf-nix-cache" login --scope "$SCOPE" --netrc "$netrc" --no-agent --no-host-key
+          echo "CF_NIX_CACHE_URL=$url"
+          echo "CF_NIX_CACHE_STATE_DIR=$RUNNER_TEMP/cf-nix-cache-state"
+          echo "CF_NIX_CACHE_SCOPE=$SCOPE"
+        } >>"$GITHUB_ENV"
         mkdir -p "$HOME/.config/nix"
-        cat >> "$HOME/.config/nix/nix.conf" <<EOF
-        extra-substituters = $CF_NIX_CACHE_URL
+        cat >>"$HOME/.config/nix/nix.conf" <<EOF
+        extra-substituters = $url
         extra-trusted-public-keys = $PUBLIC_KEY
         netrc-file = $netrc
         EOF
+
+    - name: Install cf-nix-cache CLI
+      shell: bash
+      run: |
+        flake="$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)"
+        nix build --out-link "$RUNNER_TEMP/cf-nix-cache" "path:$flake#cf-nix-cache"
+        echo "$RUNNER_TEMP/cf-nix-cache/bin" >> "$GITHUB_PATH"
+        # A CLI token (cached in CF_NIX_CACHE_STATE_DIR) for push/plan/pin; also refreshes the netrc.
+        "$RUNNER_TEMP/cf-nix-cache/bin/cf-nix-cache" login --scope "$CF_NIX_CACHE_SCOPE" \
+          --netrc "$RUNNER_TEMP/cf-nix-cache.netrc" --no-agent --no-host-key

@@ -43,8 +43,9 @@ function isChecksumError(e: unknown): boolean {
 export function registerUploadRoutes(app: App, deps: Deps, requireScope: ScopeGuard): void {
   const push = requireScope("push");
 
-  // Which of these store path hashes does the cache lack? Present ones count as "used" for GC.
-  app.post("/api/v1/missing", push, async (c) => {
+  // Which of these store path hashes does the cache lack? Present ones count as "used" for GC,
+  // like any read. Read scope suffices, so read-only CI runs (pull requests) can plan builds.
+  app.post("/api/v1/missing", requireScope("read"), async (c) => {
     const body = await readJson<{ hashes?: unknown }>(c.req.raw);
     if (!Array.isArray(body.hashes) || body.hashes.length > MAX_MISSING_QUERY) {
       throw new HttpError(400, `expected hashes[] (max ${MAX_MISSING_QUERY})`);

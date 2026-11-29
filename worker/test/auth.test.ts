@@ -115,7 +115,8 @@ describe("token enforcement", () => {
 
     const read = await h.token(["read"]);
     expect((await h.call("GET", "/00000000000000000000000000000000.narinfo", { token: read })).status).toBe(404);
-    expect((await h.call("POST", "/api/v1/missing", { token: read, json: { hashes: [] } })).status).toBe(403);
+    expect((await h.call("POST", "/api/v1/missing", { token: read, json: { hashes: [] } })).status).toBe(200);
+    expect((await h.call("POST", "/api/v1/commit", { token: read, json: { paths: [] } })).status).toBe(403);
     expect((await h.call("GET", "/api/v1/admin/stats", { token: read })).status).toBe(403);
   });
 

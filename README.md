@@ -111,7 +111,13 @@ What the module sets up:
 
 ### 3. GitHub Actions
 
-The composite action `.github/actions/setup-cache` builds the CLI, exchanges the job's OIDC token for a cache token, and configures Nix to use the cache. The job needs `permissions: id-token: write`. Then:
+The composite action `.github/actions/setup-cache`:
+
+- exchanges the job's OIDC token for a cache token with plain `curl`;
+- configures Nix to use the cache;
+- then installs the CLI. Each run pushes the CLI, so later runs download it from the cache instead of compiling it.
+
+The job needs `permissions: id-token: write`. Then:
 
 ```sh
 cf-nix-cache push --pin ci-desktop --logs ./result
@@ -119,8 +125,31 @@ cf-nix-cache push --pin ci-desktop --logs ./result
 
 `examples/` has two workflows for a NixOS config repo:
 
-- **`build.yml`** runs on changes to nix files or `flake.lock`. It builds every `nixosConfiguration` in **one** `nix build --keep-going`, so derivations shared between hosts are built once, and anything already cached is substituted. A post-build-hook records every derivation that finishes building. The push step runs even if a host fails or the job times out, so finished builds are never lost. Each host that built is pinned as `ci-<host>`; a failed host keeps its previous pin.
+- **`build.yml`** runs on changes to nix files or `flake.lock`. It only builds what is missing from the caches (see below):
+  - it evaluates every `nixosConfiguration` and runs `cf-nix-cache plan`;
+  - it builds the missing packages, all in one `nix build --keep-going`, so derivations shared between hosts are built once;
+  - if nothing is missing, it skips the build and the disk cleanup;
+  - a post-build-hook records every derivation that finishes building, and the push step runs even if something fails or the job times out, so finished builds are never lost;
+  - each host is then pinned as `ci-<host>` with `cf-nix-cache pin-roots`. A host whose packages aren't all cached keeps its previous pin.
 - **`update-flake-lock.yml`** runs nightly. It commits `nix flake update` and starts `build.yml`, because pushes made with `GITHUB_TOKEN` don't trigger workflows.
+
+#### Building only what's missing (`plan`)
+
+`cf-nix-cache plan [NAME=]<drv>...` walks each derivation graph from the top, starting from the `.drv` files that evaluation already wrote locally. Nothing is downloaded. The walk descends through **trivial** derivations: those with `preferLocalBuild`, such as the NixOS toplevel, `etc`, `system-path`, unit files and `writeText`. Nixpkgs marks them `allowSubstitutes = false`, so Nix never downloads them anyway; machines always build them locally in seconds. The walk stops at the first real package on each branch:
+
+- If the package is in this cache or on cache.nixos.org, it is skipped. A path is only committed once its whole closure is cached, so nothing below it needs checking.
+- Otherwise it goes on the build list. `nix build <drv>^*` then fetches only that package's inputs, not the whole system closure.
+
+`plan` prints `{"build": [drv...], "roots": {name: [paths]}}`. The roots are the packages where the walk stopped that live in this cache, or will once built.
+
+#### Pinning a host's packages (`pin-roots`)
+
+`cf-nix-cache pin-roots NAME <paths>` pins those roots through one synthetic store path. That path is a content-addressed text file listing the roots, with the roots as its references, the same kind of store object as a `.drv` file. The CLI computes its store path and its NAR without needing any of the roots locally. The Worker checks that every root is in the cache, then signs it and serves it like any other path:
+
+- GC keeps its whole closure alive, through the pin.
+- `nix-store -r /nix/store/…-cf-nix-cache-pin-ci-<host>` on a machine prefetches all of that host's packages in one go.
+
+If any root is missing from the cache, `pin-roots` refuses and leaves the existing pin unchanged.
 
 The Worker controls what CI may do (`worker/wrangler.toml`):
 
@@ -141,6 +170,8 @@ export CF_NIX_CACHE_URL=https://cache.example.com
 cf-nix-cache push ./result                      # closure minus cache.nixos.org minus already-cached
 cf-nix-cache push --pin laptop /run/current-system
 cf-nix-cache pins | unpin NAME
+cf-nix-cache plan host=/nix/store/…-nixos-system-host.drv   # what's missing and needs building (JSON)
+cf-nix-cache pin-roots ci-host PATH...          # pin many paths through one synthetic store path
 cf-nix-cache gc --dry-run [--retention-days N]  # admin
 cf-nix-cache stats | audit | keys list          # admin
 cf-nix-cache whoami

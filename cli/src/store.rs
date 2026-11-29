@@ -125,6 +125,86 @@ pub fn dump_nar(path: &str) -> Result<std::process::Child> {
         .context("failed to run nix-store --dump")
 }
 
+/// A derivation, as far as planning needs it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Derivation {
+    /// Output name -> store path (None for floating content-addressed outputs).
+    pub outputs: BTreeMap<String, Option<String>>,
+    /// Input derivation -> the outputs of it that are used.
+    pub input_drvs: BTreeMap<String, Vec<String>>,
+    /// `preferLocalBuild`: a trivial builder (writeText, buildEnv, runCommandLocal, the NixOS
+    /// toplevel, ...) that is cheaper to build than to download.
+    pub prefer_local_build: bool,
+}
+
+fn full_store_path(p: &str) -> String {
+    if p.starts_with('/') { p.to_string() } else { format!("/nix/store/{p}") }
+}
+
+fn is_true(v: Option<&serde_json::Value>) -> bool {
+    matches!(v, Some(serde_json::Value::Bool(true))) || matches!(v, Some(serde_json::Value::String(s)) if s == "1")
+}
+
+/// Parse `nix derivation show` output: Nix >= 2.33's `{"version": 4, "derivations": {basename: ...}}`
+/// with `inputs.drvs` and `structuredAttrs`, or the older `{path: ...}` with `inputDrvs`, where
+/// structured attrs are a JSON string in `env.__json`.
+pub fn parse_derivations(json: &str) -> Result<BTreeMap<String, Derivation>> {
+    let value: serde_json::Value = serde_json::from_str(json).context("parsing nix derivation show output")?;
+    let map = match value.get("derivations") {
+        Some(d) => d.as_object(),
+        None => value.as_object(),
+    }
+    .context("unexpected nix derivation show output")?;
+    let mut out = BTreeMap::new();
+    for (path, drv) in map {
+        let outputs = drv
+            .get("outputs")
+            .and_then(|o| o.as_object())
+            .map(|o| o.iter().map(|(name, v)| (name.clone(), v.get("path").and_then(|p| p.as_str()).map(full_store_path))).collect())
+            .unwrap_or_default();
+        let inputs = drv.get("inputs").and_then(|i| i.get("drvs")).or_else(|| drv.get("inputDrvs")).and_then(|i| i.as_object());
+        let input_drvs = inputs
+            .map(|i| {
+                i.iter()
+                    .map(|(p, v)| {
+                        // `["out"]` (old) or `{"outputs": ["out"], "dynamicOutputs": {}}`.
+                        let outs = v.get("outputs").unwrap_or(v);
+                        let outs = outs.as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(String::from)).collect()).unwrap_or_default();
+                        (full_store_path(p), outs)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let env = drv.get("env");
+        let structured = drv.get("structuredAttrs").cloned().or_else(|| {
+            env.and_then(|e| e.get("__json")).and_then(|j| j.as_str()).and_then(|j| serde_json::from_str(j).ok())
+        });
+        let prefer_local_build = is_true(env.and_then(|e| e.get("preferLocalBuild")))
+            || is_true(structured.as_ref().and_then(|s| s.get("preferLocalBuild")));
+        out.insert(full_store_path(path), Derivation { outputs, input_drvs, prefer_local_build });
+    }
+    Ok(out)
+}
+
+/// Read derivations from the local store (they exist once the expression has been evaluated).
+pub async fn derivations(drvs: &[String]) -> Result<BTreeMap<String, Derivation>> {
+    let mut out = BTreeMap::new();
+    for chunk in drvs.chunks(500) {
+        let output = Command::new("nix")
+            .args(["--extra-experimental-features", "nix-command", "derivation", "show"])
+            .args(chunk)
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .context("failed to run nix derivation show")?;
+        if !output.status.success() {
+            bail!("nix derivation show failed:\n{}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        out.extend(parse_derivations(&String::from_utf8(output.stdout)?)?);
+    }
+    Ok(out)
+}
+
 /// The build log of a derivation, if the local store has one.
 pub async fn build_log(drv: &str) -> Option<Vec<u8>> {
     let output = Command::new("nix")
@@ -226,5 +306,43 @@ mod tests {
         assert_eq!(order.len(), 4);
         assert!(pos("c") < pos("b"));
         assert!(pos("b") < pos("a"));
+    }
+
+    #[test]
+    fn parses_derivation_show_v4() {
+        // Trimmed from Nix 2.35 output for a NixOS toplevel.
+        let json = r#"{"version":4,"derivations":{
+          "gsnq184ppmwjbkyqnym3s8min3s55009-nixos-system.drv":{
+            "env":{"out":"/nix/store/glw28l3w3wm94nv6pc3x0qxgd1qdi3ps-nixos-system"},
+            "inputs":{"drvs":{"5c9g00v8bsa7nh8hy7jc0akirfxp04i4-jq-1.8.2.drv":{"dynamicOutputs":{},"outputs":["bin"]}},"srcs":[]},
+            "outputs":{"out":{"path":"glw28l3w3wm94nv6pc3x0qxgd1qdi3ps-nixos-system"}},
+            "structuredAttrs":{"preferLocalBuild":true,"allowSubstitutes":false}},
+          "4316m4l2zipyb3y0d270sgacm8kk5dm4-etc.drv":{
+            "env":{"preferLocalBuild":"1"},"inputs":{"drvs":{},"srcs":[]},
+            "outputs":{"out":{"path":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-etc"}}},
+          "5c9g00v8bsa7nh8hy7jc0akirfxp04i4-jq-1.8.2.drv":{
+            "env":{},"inputs":{"drvs":{},"srcs":[]},
+            "outputs":{"bin":{"path":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-jq-1.8.2-bin"},"ca":{}}}}}"#;
+        let drvs = parse_derivations(json).unwrap();
+        let top = &drvs["/nix/store/gsnq184ppmwjbkyqnym3s8min3s55009-nixos-system.drv"];
+        assert!(top.prefer_local_build);
+        assert_eq!(top.outputs["out"].as_deref(), Some("/nix/store/glw28l3w3wm94nv6pc3x0qxgd1qdi3ps-nixos-system"));
+        assert_eq!(top.input_drvs["/nix/store/5c9g00v8bsa7nh8hy7jc0akirfxp04i4-jq-1.8.2.drv"], vec!["bin".to_string()]);
+        assert!(drvs["/nix/store/4316m4l2zipyb3y0d270sgacm8kk5dm4-etc.drv"].prefer_local_build);
+        let jq = &drvs["/nix/store/5c9g00v8bsa7nh8hy7jc0akirfxp04i4-jq-1.8.2.drv"];
+        assert!(!jq.prefer_local_build);
+        assert_eq!(jq.outputs["ca"], None, "floating content-addressed output");
+    }
+
+    #[test]
+    fn parses_derivation_show_legacy() {
+        let json = r#"{"/nix/store/gsnq184ppmwjbkyqnym3s8min3s55009-top.drv":{
+            "env":{"__json":"{\"preferLocalBuild\":true}"},
+            "inputDrvs":{"/nix/store/5c9g00v8bsa7nh8hy7jc0akirfxp04i4-jq.drv":["out"]},
+            "outputs":{"out":{"path":"/nix/store/glw28l3w3wm94nv6pc3x0qxgd1qdi3ps-top"}}}}"#;
+        let drvs = parse_derivations(json).unwrap();
+        let top = &drvs["/nix/store/gsnq184ppmwjbkyqnym3s8min3s55009-top.drv"];
+        assert!(top.prefer_local_build);
+        assert_eq!(top.input_drvs["/nix/store/5c9g00v8bsa7nh8hy7jc0akirfxp04i4-jq.drv"], vec!["out".to_string()]);
     }
 }

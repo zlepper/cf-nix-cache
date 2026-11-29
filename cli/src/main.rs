@@ -2,7 +2,9 @@ mod api;
 mod auth;
 mod netrc;
 mod nix32;
+mod plan;
 mod push;
+mod roots;
 mod store;
 mod upstream;
 
@@ -145,6 +147,34 @@ enum Command {
         /// Directory for temporary compressed NARs.
         #[arg(long, env = "TMPDIR")]
         tmpdir: Option<PathBuf>,
+        #[command(flatten)]
+        creds: CredentialArgs,
+    },
+    /// Work out what CI has to build: walks each derivation's graph through trivial
+    /// (preferLocalBuild) derivations and stops at packages already cached here or upstream.
+    /// Prints JSON: {"build": [drv...], "roots": {name: [store paths]}}.
+    Plan {
+        /// Derivations as `[NAME=]/nix/store/...drv` (or installables, resolved with nix).
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// Upstream caches whose packages need no building (repeatable).
+        #[arg(long = "upstream", default_value = upstream::DEFAULT_UPSTREAM)]
+        upstreams: Vec<String>,
+        /// Ignore upstream caches.
+        #[arg(long)]
+        no_upstream_filter: bool,
+        #[command(flatten)]
+        creds: CredentialArgs,
+    },
+    /// Pin store paths through one synthetic store path that references them all (GC keeps its
+    /// closure; `nix-store -r` on it prefetches everything). Fails, leaving the pin unchanged,
+    /// unless every path is in the cache.
+    PinRoots {
+        name: String,
+        paths: Vec<String>,
+        /// Also read paths from stdin, whitespace-separated.
+        #[arg(long)]
+        stdin: bool,
         #[command(flatten)]
         creds: CredentialArgs,
     },
@@ -300,6 +330,24 @@ async fn main() -> Result<()> {
                 tmpdir,
             };
             push::push(&api, &paths, &opts).await?;
+        }
+        Command::Plan { targets, upstreams, no_upstream_filter, creds } => {
+            let mut parsed = Vec::new();
+            for t in &targets {
+                parsed.push(plan::parse_target(t).await?);
+            }
+            let api = authed(&url, &creds, ScopeArg::Read).await?;
+            let upstreams = if no_upstream_filter { vec![] } else { upstreams };
+            print_json(&serde_json::to_value(plan::plan(&api, &upstreams, &parsed).await?)?)?;
+        }
+        Command::PinRoots { name, mut paths, stdin, creds } => {
+            if stdin {
+                let mut input = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+                paths.extend(input.split_whitespace().map(String::from));
+            }
+            let api = authed(&url, &creds, ScopeArg::Push).await?;
+            println!("{}", roots::pin_roots(&api, &name, &paths).await?);
         }
         Command::Info => print_json(&Api::new(&url)?.info().await?)?,
         Command::Whoami { creds } => print_json(&authed(&url, &creds, ScopeArg::Read).await?.whoami().await?)?,

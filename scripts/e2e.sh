@@ -7,9 +7,12 @@
 #   4. push it: hello must be skipped, the rest uploaded, signed and pinned
 #   5. substitute it into a fresh chroot store with nix, using netrc auth, from
 #      our cache + cache.nixos.org, with signature checking on
-#   6. a dead SSH agent must not break pushing with a cached token, and a failed
+#   6. plan walks through a trivial wrapper (like a NixOS toplevel) and lists only the
+#      package that is missing everywhere; pin-roots pins the cached packages through one
+#      synthetic store path, which nix substitutes (closure included) with signatures on
+#   7. a dead SSH agent must not break pushing with a cached token, and a failed
 #      login must not touch the netrc
-#   7. GC with 0 days retention keeps the pinned closure and drops the rest
+#   8. GC with 0 days retention keeps the pinned closures and drops the rest
 set -euo pipefail
 source "$(dirname "$0")/lib/devshell.sh"
 
@@ -79,14 +82,23 @@ creds=(--key "$tmp/id" --no-agent --no-host-key)
 
 step "building test paths"
 rand="$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-build() { # name body
-  nix build --impure --no-link --print-out-paths --expr "
-    let pkgs = (builtins.getFlake \"nixpkgs\").legacyPackages.\${builtins.currentSystem}; in
-    $1"
+cat >"$tmp/graph.nix" <<EOF
+let
+  pkgs = (builtins.getFlake "nixpkgs").legacyPackages.\${builtins.currentSystem};
+  dep = pkgs.writeText "e2e-dep-$rand" "$rand";
+in rec {
+  top = pkgs.runCommand "e2e-top-$rand" {} "mkdir \$out; ln -s \${dep} \$out/dep; ln -s \${pkgs.hello} \$out/hello";
+  other = pkgs.writeText "e2e-other-$rand" "other $rand";
+  fresh = pkgs.runCommand "e2e-fresh-$rand" {} "echo fresh $rand > \$out";
+  # A trivial wrapper, like the NixOS toplevel: plan walks through it, CI never builds it.
+  host = pkgs.runCommandLocal "e2e-host-$rand" {} "mkdir \$out; ln -s \${top} \$out/top; ln -s \${fresh} \$out/fresh";
 }
-top="$(build "let dep = pkgs.writeText \"e2e-dep-$rand\" \"$rand\"; in
-  pkgs.runCommand \"e2e-top-$rand\" {} \"mkdir \$out; ln -s \${dep} \$out/dep; ln -s \${pkgs.hello} \$out/hello\"")"
-other="$(build "pkgs.writeText \"e2e-other-$rand\" \"other $rand\"")"
+EOF
+build() { nix build --impure --no-link --print-out-paths -f "$tmp/graph.nix" "$1"; }
+drv_of() { nix eval --impure --raw -f "$tmp/graph.nix" "$1.drvPath"; }
+out_of() { nix eval --impure --raw -f "$tmp/graph.nix" "$1.outPath"; }
+top="$(build top)"
+other="$(build other)"
 dep="$(nix path-info --recursive "$top" | grep "e2e-dep-$rand")"
 hello="$(nix path-info --recursive "$top" | grep -- '-hello-' | head -1)"
 echo "top=$top"
@@ -117,6 +129,33 @@ nix-store --store "$tmp/root" --realise "$top" \
   --option require-sigs true >"$tmp/realise.log" 2>&1 || { cat "$tmp/realise.log"; fail "substitution failed"; }
 [ "$(cat "$tmp/root$dep")" = "$rand" ] || fail "substituted dep has wrong content"
 echo "substituted $top into $tmp/root"
+
+step "plan: walk trivial derivations, build only packages missing everywhere"
+fresh="$(out_of fresh)"
+"$cli" --url "$url" plan "${creds[@]}" "host=$(drv_of host)" >"$tmp/plan.json"
+cat "$tmp/plan.json"
+[ "$(jq -c .build "$tmp/plan.json")" = "$(jq -nc --arg d "$(drv_of fresh)" '[$d]')" ] ||
+  fail "plan should build only the fresh package (top is cached, hello upstream, host trivial)"
+[ "$(jq -c .roots.host "$tmp/plan.json")" = "$(printf '%s\n' "$top" "$fresh" | sort | jq -Rnc '[inputs]')" ] ||
+  fail "roots should be the cached top and the fresh package"
+nix build --no-link "$(jq -r '.build[0]' "$tmp/plan.json")^*"
+"$cli" --url "$url" push "${creds[@]}" "$fresh" >/dev/null 2>&1
+"$cli" --url "$url" plan "${creds[@]}" "host=$(drv_of host)" | jq -e '.build == []' >/dev/null ||
+  fail "after pushing, nothing should be left to build"
+
+step "pin-roots: one synthetic store path keeps the host's packages; nix accepts and fetches it"
+root="$(jq -r '.roots.host[]' "$tmp/plan.json" | "$cli" --url "$url" pin-roots "${creds[@]}" --stdin e2e-host)"
+echo "root=$root"
+nix-store --store "$tmp/root2" --realise "$root" \
+  --option substituters "$url https://cache.nixos.org" \
+  --option trusted-public-keys "$pubkey cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=" \
+  --option netrc-file "$tmp/netrc" \
+  --option require-sigs true >"$tmp/realise2.log" 2>&1 || { cat "$tmp/realise2.log"; fail "substituting the pin root failed"; }
+[ "$(cat "$tmp/root2$fresh")" = "fresh $rand" ] || fail "pin root closure is missing the fresh package"
+[ -e "$tmp/root2$top/dep" ] || fail "pin root closure is missing top"
+if "$cli" --url "$url" pin-roots "${creds[@]}" e2e-host "$other" "$(out_of host)" 2>/dev/null; then
+  fail "pin-roots must refuse roots that are not in the cache"
+fi
 
 step "dead SSH agent: push uses the cached token; failed login leaves netrc alone"
 cp "$tmp/netrc" "$tmp/netrc.before"
