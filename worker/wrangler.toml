@@ -3,12 +3,17 @@ main = "src/index.ts"
 compatibility_date = "2026-11-01"
 compatibility_flags = ["nodejs_compat"]
 
+# Served at https://cf-nix-cache.<subdomain>.workers.dev. Version preview URLs are off:
+# they would expose uploaded versions running against the production D1/R2 bindings.
+workers_dev = true
+preview_urls = false
+
 # Uncomment and set to serve from your own domain instead of *.workers.dev.
 # routes = [{ pattern = "cache.example.com", custom_domain = true }]
 
 [vars]
 # GitHub user whose public SSH keys (https://github.com/<user>.keys) get admin+push+read.
-GITHUB_USER = "CHANGE-ME"
+GITHUB_USER = "zlepper"
 # Comma-separated GitHub owners whose Actions OIDC tokens are accepted. Defaults to GITHUB_USER.
 GITHUB_OIDC_OWNERS = ""
 # Optional comma-separated allowlist of "owner/repo". Empty = every repo of the allowed owners.
@@ -36,7 +41,7 @@ bucket_name = "cf-nix-cache"
 [[d1_databases]]
 binding = "DB"
 database_name = "cf-nix-cache"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "c9af0fd5-4421-4afe-bdc7-e0981e0e9230"
 migrations_dir = "migrations"
 
 [triggers]

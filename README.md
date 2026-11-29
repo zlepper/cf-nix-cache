@@ -38,17 +38,34 @@ A single-tenant Nix binary cache on Cloudflare Workers, R2 and D1.
 ### 1. Cloudflare
 
 ```sh
-nix develop
-(cd worker && npx wrangler login)
 scripts/bootstrap.sh <your-github-user> cache.example.com-1 --backup-key ~/cache-signing-key
 ```
 
-The script:
+You only need Nix with flakes. The script:
 
+- enters the repo's dev shell on its own, which provides node, wrangler and the other tools;
+- runs `wrangler login` (in your browser) if you aren't logged in yet;
 - creates the R2 bucket and the D1 database, and applies the migrations;
 - generates the narinfo signing key and the token secret, and stores both with `wrangler secret put` (they are never printed);
 - deploys the Worker;
 - prints the public key and a NixOS snippet.
+
+#### Automatic deploys (Workers Builds)
+
+After bootstrap, commit `worker/wrangler.toml` (it now holds the `database_id`) and run:
+
+```sh
+scripts/setup-builds.sh
+```
+
+The script uses the `cf` and `gh` CLIs to connect the repository to Workers Builds:
+
+- root directory `/worker`;
+- deploy command `npm run deploy`, which runs typecheck, then tests, then D1 migrations, then `wrangler deploy`, so a failing test stops the deploy;
+- only builds when files under `worker/` change;
+- preview builds are off, because previews would use the production D1 and R2 bindings.
+
+Cloudflare's GitHub app must be allowed to access the repository. The build token needs D1, R2 and Workers Scripts write; the auto-generated Workers Builds token includes all three.
 
 To use your own domain, set `routes` in `worker/wrangler.toml`. Keep the signing key backup in your password manager. Without it, a lost key means every cached narinfo has to be signed again.
 
@@ -179,6 +196,8 @@ nix flake check                                          # package (with tests) 
 scripts/e2e.sh                                           # local Worker + CLI + real nix substitution
 scripts/gen-fixtures.sh                                  # regenerate ssh-keygen / nix test fixtures
 ```
+
+The scripts in `scripts/` enter the dev shell themselves (`scripts/lib/devshell.sh`), so you can run them from any shell.
 
 ## Not implemented (yet)
 

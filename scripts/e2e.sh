@@ -11,6 +11,7 @@
 #      login must not touch the netrc
 #   7. GC with 0 days retention keeps the pinned closure and drops the rest
 set -euo pipefail
+source "$(dirname "$0")/lib/devshell.sh"
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 port="${E2E_PORT:-8787}"

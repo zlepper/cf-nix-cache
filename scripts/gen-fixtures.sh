@@ -4,6 +4,7 @@
 #
 # Keys are throwaway and only the public halves (plus a test-only nix signing key) are kept.
 set -euo pipefail
+source "$(dirname "$0")/lib/devshell.sh"
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/worker/test/fixtures/generated.json"

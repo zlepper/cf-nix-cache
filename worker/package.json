@@ -2,9 +2,10 @@
   "name": "cf-nix-cache-worker",
   "private": true,
   "type": "module",
+  "packageManager": "npm@11.19.1",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "deploy": "npm run typecheck && npm test && npm run migrate:remote && wrangler deploy",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "migrate:local": "wrangler d1 migrations apply cf-nix-cache --local",

@@ -34,6 +34,8 @@
             openssh
             jq
           ];
+          # Lets scripts/lib/devshell.sh detect that it is already inside this shell.
+          CF_NIX_CACHE_DEVSHELL = "1";
         };
       });
 
