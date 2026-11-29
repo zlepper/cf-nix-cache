@@ -19,6 +19,7 @@ export default defineConfig(async () => {
             GITHUB_OIDC_OWNERS: "",
             GITHUB_OIDC_REPOS: "",
             GITHUB_OIDC_PUSH_REFS: "refs/heads/main",
+            BENCH_D1: process.env.BENCH_D1 ?? "",
           },
         },
       }),

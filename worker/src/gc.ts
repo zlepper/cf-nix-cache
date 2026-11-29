@@ -29,7 +29,8 @@ WITH RECURSIVE
   ),
   live(hash) AS (
     SELECT hash FROM roots
-    UNION SELECT r.ref_hash FROM refs r JOIN live l ON r.referrer = l.hash
+    UNION SELECT substr(r.value, 1, 32)
+    FROM live l JOIN narinfo n ON n.hash = l.hash, json_each(n.refs) r
   )`;
 
 // A chunk goes once no manifest references it and it is past the staging grace period.
@@ -81,11 +82,13 @@ export async function runGc(
     )
       .bind(cutoff)
       .first<{ n: number }>();
+    // Uncorrelated, so the live set is computed once rather than once per chunk.
     const chunks = await env.DB.prepare(
-      `${liveNars} SELECT COUNT(*) AS n, COALESCE(SUM(file_size), 0) AS bytes FROM chunks c
-       WHERE c.created_at < ?2
-         AND NOT EXISTS (SELECT 1 FROM nar_chunks m WHERE m.chunk_hash = c.hash
-                         AND m.nar_hash IN (SELECT nar_hash FROM live_nars))`,
+      `${liveNars},
+         live_chunks(hash) AS (SELECT m.chunk_hash FROM nar_chunks m
+                               WHERE m.nar_hash IN (SELECT nar_hash FROM live_nars))
+       SELECT COUNT(*) AS n, COALESCE(SUM(file_size), 0) AS bytes FROM chunks c
+       WHERE c.created_at < ?2 AND c.hash NOT IN (SELECT hash FROM live_chunks)`,
     )
       .bind(cutoff, stagedCutoff)
       .first<{ n: number; bytes: number }>();
@@ -103,7 +106,7 @@ export async function runGc(
 
   let iterations = 0;
 
-  // 1. Drop dead narinfos (and their refs). Their NARs' manifests may become orphans.
+  // 1. Drop dead narinfos. Their NARs' manifests may become orphans.
   for (; iterations < MAX_ITERATIONS; iterations++) {
     const { results } = await env.DB.prepare(
       `${LIVE_CTE} SELECT hash, nar_size FROM narinfo
@@ -113,10 +116,7 @@ export async function runGc(
       .all<{ hash: string; nar_size: number }>();
     if (results.length === 0) break;
     const [chunk] = jsonChunks(results.map((r) => r.hash));
-    await env.DB.batch([
-      env.DB.prepare("DELETE FROM refs WHERE referrer IN (SELECT value FROM json_each(?))").bind(chunk),
-      env.DB.prepare("DELETE FROM narinfo WHERE hash IN (SELECT value FROM json_each(?))").bind(chunk),
-    ]);
+    await env.DB.prepare("DELETE FROM narinfo WHERE hash IN (SELECT value FROM json_each(?))").bind(chunk).run();
     report.paths += results.length;
     report.narBytes += results.reduce((n, r) => n + r.nar_size, 0);
   }

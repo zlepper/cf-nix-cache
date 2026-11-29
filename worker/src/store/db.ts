@@ -87,6 +87,7 @@ interface NarInfoRow {
   deriver: string | null;
   ca: string | null;
   sig: string;
+  refs: string; // JSON array of sorted reference basenames
   last_accessed: number;
 }
 
@@ -94,11 +95,7 @@ export async function getNarInfo(
   db: D1Database,
   hash: string,
 ): Promise<{ info: NarInfo; lastAccessed: number } | null> {
-  const [row, refs] = await db.batch([
-    db.prepare("SELECT * FROM narinfo WHERE hash = ?").bind(hash),
-    db.prepare("SELECT ref_name FROM refs WHERE referrer = ? ORDER BY ref_name").bind(hash),
-  ]);
-  const r = (row.results as NarInfoRow[])[0];
+  const r = await db.prepare("SELECT * FROM narinfo WHERE hash = ?").bind(hash).first<NarInfoRow>();
   if (!r) return null;
   return {
     info: {
@@ -107,7 +104,7 @@ export async function getNarInfo(
       narSize: r.nar_size,
       fileSize: r.file_size,
       compression: r.compression,
-      references: (refs.results as { ref_name: string }[]).map((x) => x.ref_name),
+      references: JSON.parse(r.refs) as string[],
       deriver: r.deriver,
       ca: r.ca,
       sig: r.sig,
@@ -218,29 +215,19 @@ export async function insertNarInfos(
     d: r.deriver,
     ca: r.ca,
     s: r.sig,
+    r: JSON.stringify(r.references.map((ref) => ref.name).sort()),
   }));
   for (const chunk of jsonChunks(infoRows)) {
     stmts.push(
       db
         .prepare(
           `INSERT OR IGNORE INTO narinfo (hash, store_path, nar_hash, nar_size, file_size,
-             compression, deriver, ca, sig, pushed_by, created_at, last_accessed)
+             compression, deriver, ca, sig, refs, pushed_by, created_at, last_accessed)
            SELECT value->>'h', value->>'p', value->>'nh', value->>'ns', value->>'fs',
-                  value->>'c', value->>'d', value->>'ca', value->>'s', ?2, ?3, ?3
+                  value->>'c', value->>'d', value->>'ca', value->>'s', value->>'r', ?2, ?3, ?3
            FROM json_each(?1)`,
         )
         .bind(chunk, actor, now),
-    );
-  }
-  const refRows = rows.flatMap((r) => r.references.map((ref) => ({ r: r.hash, h: ref.hash, n: ref.name })));
-  for (const chunk of jsonChunks(refRows)) {
-    stmts.push(
-      db
-        .prepare(
-          `INSERT OR IGNORE INTO refs (referrer, ref_hash, ref_name)
-           SELECT value->>'r', value->>'h', value->>'n' FROM json_each(?1)`,
-        )
-        .bind(chunk),
     );
   }
   // One JSON row per NAR, so jsonChunks never splits a manifest across statements.
