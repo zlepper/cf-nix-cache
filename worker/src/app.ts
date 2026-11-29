@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import { githubOidcLogin } from "./auth/oidc";
 import { sshLogin, type SshLoginRequest } from "./auth/ssh-login";
+import { MAX_CHUNKS_PER_NAR } from "./commit";
 import { tokenFromAuthorization, verifyToken, type TokenClaims } from "./auth/token";
 import { HttpError, type Deps, type Env, type Scope } from "./env";
 import { signingKeyFromEnv } from "./nix/signing";
@@ -57,7 +58,12 @@ export function createApp(deps: Deps): App {
   // ---- public endpoints
   app.get("/api/v1/info", async (c) => {
     const key = await signingKeyFromEnv(c.env.NIX_SIGNING_KEY);
-    return c.json({ version: VERSION, publicKey: key.publicKey, priority: Number(c.env.CACHE_PRIORITY || 50) });
+    return c.json({
+      version: VERSION,
+      publicKey: key.publicKey,
+      priority: Number(c.env.CACHE_PRIORITY || 50),
+      maxChunksPerNar: MAX_CHUNKS_PER_NAR,
+    });
   });
 
   app.post("/api/v1/auth/ssh", async (c) => {

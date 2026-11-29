@@ -87,9 +87,8 @@ describe("narinfo fingerprint and signatures", () => {
     );
     const text = renderNarInfo({
       storePath: "/nix/store/x",
-      narHash: "sha256:h",
+      narHash: `sha256:${"f".repeat(52)}`,
       narSize: 1,
-      fileHash: "f".repeat(52),
       fileSize: 1,
       compression: "zstd",
       references: [b, a],
@@ -104,8 +103,8 @@ describe("narinfo fingerprint and signatures", () => {
 
   it("parses NAR file names", () => {
     const h = "0w75j54iz5v5l2q0c1q2lmyc0rhyg8vmsxvlv592yaahqin14vw0";
-    expect(parseNarFileName(`${h}.nar.zst`)).toEqual({ fileHash: h, ext: ".zst" });
-    expect(parseNarFileName(`${h}.nar`)).toEqual({ fileHash: h, ext: "" });
+    expect(parseNarFileName(`${h}.nar.zst`)).toEqual({ narHash: `sha256:${h}`, ext: ".zst" });
+    expect(parseNarFileName(`${h}.nar`)).toEqual({ narHash: `sha256:${h}`, ext: "" });
     expect(parseNarFileName(`../${h}.nar`)).toBeNull();
   });
 });

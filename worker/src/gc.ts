@@ -2,7 +2,7 @@ import { int, type Env } from "./env";
 import { audit, jsonChunks } from "./store/db";
 
 const DAY = 86400;
-/** Uncommitted (staged) NARs younger than this are left alone: a push may still be in flight. */
+/** Unreferenced (staged) chunks younger than this are left alone: a push may still be in flight. */
 export const STAGED_GRACE_SECONDS = DAY;
 const BATCH = 500;
 const MAX_ITERATIONS = 40;
@@ -12,8 +12,9 @@ export interface GcReport {
   retentionDays: number;
   paths: number;
   narBytes: number;
-  files: number;
-  fileBytes: number;
+  manifests: number;
+  chunks: number;
+  chunkBytes: number;
   logs: number;
   complete: boolean;
 }
@@ -31,10 +32,16 @@ WITH RECURSIVE
     UNION SELECT r.ref_hash FROM refs r JOIN live l ON r.referrer = l.hash
   )`;
 
-const ORPHAN_NARS = `
-  FROM nars n
-  WHERE n.created_at < ?1
-    AND NOT EXISTS (SELECT 1 FROM narinfo i WHERE i.file_hash = n.file_hash)`;
+// A chunk goes once no manifest references it and it is past the staging grace period.
+const ORPHAN_CHUNKS = `
+  FROM chunks c
+  WHERE c.created_at < ?1
+    AND NOT EXISTS (SELECT 1 FROM nar_chunks m WHERE m.chunk_hash = c.hash)`;
+
+// Manifests of NARs that no narinfo uses any more.
+const ORPHAN_MANIFESTS = `
+  SELECT DISTINCT m.nar_hash FROM nar_chunks m
+  WHERE NOT EXISTS (SELECT 1 FROM narinfo i WHERE i.nar_hash = m.nar_hash)`;
 
 export async function runGc(
   env: Env,
@@ -50,8 +57,9 @@ export async function runGc(
     retentionDays,
     paths: 0,
     narBytes: 0,
-    files: 0,
-    fileBytes: 0,
+    manifests: 0,
+    chunks: 0,
+    chunkBytes: 0,
     logs: 0,
     complete: true,
   };
@@ -63,13 +71,21 @@ export async function runGc(
     )
       .bind(cutoff)
       .first<{ n: number; bytes: number }>();
-    // A NAR goes once no live narinfo points at it and it is past the staging grace period.
-    const files = await env.DB.prepare(
-      `${LIVE_CTE}
-       SELECT COUNT(*) AS n, COALESCE(SUM(file_size), 0) AS bytes FROM nars n
-       WHERE n.created_at < ?2
-         AND NOT EXISTS (SELECT 1 FROM narinfo i WHERE i.file_hash = n.file_hash
-                         AND i.hash IN (SELECT hash FROM live))`,
+    // What would be left once the dead narinfos are gone: manifests of NARs no live narinfo
+    // uses, and chunks (past the grace period) that no remaining manifest references.
+    const liveNars = `${LIVE_CTE},
+      live_nars(nar_hash) AS (SELECT DISTINCT nar_hash FROM narinfo WHERE hash IN (SELECT hash FROM live))`;
+    const manifests = await env.DB.prepare(
+      `${liveNars} SELECT COUNT(DISTINCT nar_hash) AS n FROM nar_chunks
+       WHERE nar_hash NOT IN (SELECT nar_hash FROM live_nars)`,
+    )
+      .bind(cutoff)
+      .first<{ n: number }>();
+    const chunks = await env.DB.prepare(
+      `${liveNars} SELECT COUNT(*) AS n, COALESCE(SUM(file_size), 0) AS bytes FROM chunks c
+       WHERE c.created_at < ?2
+         AND NOT EXISTS (SELECT 1 FROM nar_chunks m WHERE m.chunk_hash = c.hash
+                         AND m.nar_hash IN (SELECT nar_hash FROM live_nars))`,
     )
       .bind(cutoff, stagedCutoff)
       .first<{ n: number; bytes: number }>();
@@ -78,15 +94,16 @@ export async function runGc(
       .first<{ n: number }>();
     report.paths = dead?.n ?? 0;
     report.narBytes = dead?.bytes ?? 0;
-    report.files = files?.n ?? 0;
-    report.fileBytes = files?.bytes ?? 0;
+    report.manifests = manifests?.n ?? 0;
+    report.chunks = chunks?.n ?? 0;
+    report.chunkBytes = chunks?.bytes ?? 0;
     report.logs = logs?.n ?? 0;
     return report;
   }
 
   let iterations = 0;
 
-  // 1. Drop dead narinfos (and their refs). Their NARs become orphans.
+  // 1. Drop dead narinfos (and their refs). Their NARs' manifests may become orphans.
   for (; iterations < MAX_ITERATIONS; iterations++) {
     const { results } = await env.DB.prepare(
       `${LIVE_CTE} SELECT hash, nar_size FROM narinfo
@@ -104,27 +121,41 @@ export async function runGc(
     report.narBytes += results.reduce((n, r) => n + r.nar_size, 0);
   }
 
-  // 2. Delete orphaned NAR files: R2 first, then the row, so a failure is retried next run.
+  // 2. Drop manifests no narinfo uses any more. Their chunks may become orphans.
   for (; iterations < MAX_ITERATIONS; iterations++) {
-    const { results } = await env.DB.prepare(
-      `SELECT n.file_hash, n.r2_key, n.file_size ${ORPHAN_NARS} LIMIT ?2`,
-    )
-      .bind(stagedCutoff, BATCH)
-      .all<{ file_hash: string; r2_key: string; file_size: number }>();
+    const { results } = await env.DB.prepare(`${ORPHAN_MANIFESTS} LIMIT ?1`).bind(BATCH).all<{ nar_hash: string }>();
     if (results.length === 0) break;
-    await env.BUCKET.delete(results.map((r) => r.r2_key));
-    const [chunk] = jsonChunks(results.map((r) => r.file_hash));
+    const [chunk] = jsonChunks(results.map((r) => r.nar_hash));
     await env.DB.prepare(
-      `DELETE FROM nars WHERE file_hash IN (SELECT value FROM json_each(?1))
-         AND NOT EXISTS (SELECT 1 FROM narinfo i WHERE i.file_hash = nars.file_hash)`,
+      `DELETE FROM nar_chunks WHERE nar_hash IN (SELECT value FROM json_each(?1))
+         AND NOT EXISTS (SELECT 1 FROM narinfo i WHERE i.nar_hash = nar_chunks.nar_hash)`,
     )
       .bind(chunk)
       .run();
-    report.files += results.length;
-    report.fileBytes += results.reduce((n, r) => n + r.file_size, 0);
+    report.manifests += results.length;
   }
 
-  // 3. Expire build logs.
+  // 3. Delete orphaned chunks: R2 first, then the row, so a failure is retried next run.
+  for (; iterations < MAX_ITERATIONS; iterations++) {
+    const { results } = await env.DB.prepare(
+      `SELECT c.hash, c.r2_key, c.file_size ${ORPHAN_CHUNKS} LIMIT ?2`,
+    )
+      .bind(stagedCutoff, BATCH)
+      .all<{ hash: string; r2_key: string; file_size: number }>();
+    if (results.length === 0) break;
+    await env.BUCKET.delete(results.map((r) => r.r2_key));
+    const [chunk] = jsonChunks(results.map((r) => r.hash));
+    await env.DB.prepare(
+      `DELETE FROM chunks WHERE hash IN (SELECT value FROM json_each(?1))
+         AND NOT EXISTS (SELECT 1 FROM nar_chunks m WHERE m.chunk_hash = chunks.hash)`,
+    )
+      .bind(chunk)
+      .run();
+    report.chunks += results.length;
+    report.chunkBytes += results.reduce((n, r) => n + r.file_size, 0);
+  }
+
+  // 4. Expire build logs.
   for (; iterations < MAX_ITERATIONS; iterations++) {
     const { results } = await env.DB.prepare("SELECT drv FROM logs WHERE created_at < ? LIMIT ?")
       .bind(logCutoff, BATCH)
@@ -137,7 +168,7 @@ export async function runGc(
   }
 
   report.complete = iterations < MAX_ITERATIONS;
-  if (report.paths + report.files + report.logs > 0) {
+  if (report.paths + report.manifests + report.chunks + report.logs > 0) {
     await audit(env.DB, now, opts.actor ?? "cron", "gc", report);
   }
   return report;

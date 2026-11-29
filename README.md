@@ -5,6 +5,7 @@ A single-tenant Nix binary cache on Cloudflare Workers, R2 and D1.
 - **Pulls** are authenticated. Each machine's SSH host key gets a short-lived token, which nix-daemon reads from netrc.
 - **Pushes** come from your machines (your GitHub SSH keys or enrolled host keys) or from GitHub Actions (OIDC, with no stored secrets).
 - **Anything already on cache.nixos.org is never uploaded.** You only pay for what Hydra doesn't build.
+- **NARs are deduplicated by content-defined chunks** (like attic). A rebuilt package only uploads and stores the parts that changed.
 - **The Worker signs narinfos.** The signing key never leaves Cloudflare, and pushers never hold it.
 - **Daily GC** removes paths that haven't been used recently. Named pins (e.g. `nightly-desktop`) keep whole closures alive.
 
@@ -13,7 +14,7 @@ A single-tenant Nix binary cache on Cloudflare Workers, R2 and D1.
  ┌───────────────────────────┐   HTTPS   ┌──────────────────────────────┐
  │ nix-daemon ─ netrc token ─┼──────────▶│ Worker (TypeScript, Hono)    │──▶ D1: narinfo, refs, keys,
  │ timer: cf-nix-cache login │─ SSHSIG ─▶│  /nix-cache-info  *.narinfo  │        pins, audit log
- │        (host key)         │           │  /nar/*  /log/*              │──▶ R2: nar/<filehash>, log/<drv>
+ │        (host key)         │           │  /nar/*  /log/*              │──▶ R2: chunk/<hash>, log/<drv>
  │ post-build-hook → push    │           │  /api/v1/* auth, upload, ... │
  └───────────────────────────┘           │  cron: GC                    │
  GitHub Actions ─ OIDC JWT ─────────────▶│  secrets: NIX_SIGNING_KEY,   │
@@ -69,7 +70,7 @@ Cloudflare's GitHub app must be allowed to access the repository. The build toke
 
 To use your own domain, set `routes` in `worker/wrangler.toml`. Keep the signing key backup in your password manager. Without it, a lost key means every cached narinfo has to be signed again.
 
-The free Workers plan is enough: the Worker never hashes NAR contents itself. R2 verifies single uploads, and Nix clients verify the signed `NarHash` of everything they substitute.
+The free Workers plan is enough: the Worker never hashes, compresses or decompresses NAR contents itself. R2 verifies uploads, and Nix clients verify the signed `NarHash` of everything they substitute.
 
 ### 2. NixOS machines
 
@@ -202,17 +203,32 @@ A locked or absent agent is never fatal:
 1. `nix path-info --recursive` lists the closure.
 2. HEAD requests to `cache.nixos.org/<hash>.narinfo` drop everything Hydra already serves (`--upstream` adds more caches; `--no-upstream-filter` disables the check). A failed check counts as "not upstream", so the path gets pushed.
 3. `POST /api/v1/missing` drops paths the cache already has. A hit also counts as "used" for GC, so nightly rebuilds keep their closure alive.
-4. NARs are **staged in parallel in any order**. Each is dumped, checked against the store's `narHash` (so a corrupt store path is never uploaded), zstd-compressed to a temp file and uploaded. Dumping and compressing run on as many NARs at once as there are CPUs (`--compress-jobs`); up to 16 NARs are in flight at once (`--jobs`).
-   - Files up to 90 MiB go up in one `PUT`, and R2 verifies the sha256.
-   - Larger files use R2 multipart, in 32 MiB parts uploaded in parallel. R2 multipart has no checksum, and hashing the assembled object would exceed Workers' CPU limits, so the Worker checks its size; Nix clients still verify every NAR's signed `NarHash` on download.
+4. NARs are **staged in parallel in any order**. Each is dumped and checked against the store's `narHash` (so a corrupt store path is never uploaded), then split into chunks (see below). Each chunk is compressed on its own as one zstd frame, into a temp file. Dumping, chunking and compressing run on as many NARs at once as there are CPUs (`--compress-jobs`); up to 16 NARs are in flight at once (`--jobs`).
+   - `POST /api/v1/chunks/missing` returns the chunks the cache doesn't have yet. Only those are uploaded, up to 16 at a time.
+   - Each chunk goes up in one `PUT`, and R2 verifies its sha256.
+   - The only chunks over 90 MiB are whole NARs too big to split (see below). They use R2 multipart, in 32 MiB parts uploaded in parallel. R2 multipart has no checksum, and hashing the assembled object would exceed Workers' CPU limits, so the Worker checks its size; Nix clients still verify every NAR's signed `NarHash` on download.
 
-   Staged NARs aren't visible to clients. If some uploads fail, everything that doesn't depend on them is still committed, and the push exits non-zero. The final log line breaks the push time down by phase.
+   Staged chunks aren't visible to clients. If some uploads fail, everything that doesn't depend on them is still committed, and the push exits non-zero. The final log lines say how much was uploaded and how much the cache already had, and break the push time down by phase.
 5. `POST /api/v1/commit` publishes narinfos in batches, in dependency order. Each commit is all-or-nothing. The Worker:
-   - checks that every NAR was staged;
+   - checks that every chunk was staged, and that the chunks add up to the NAR's size;
+   - records each NAR's chunk list (its manifest), unless the NAR is already in the cache under another store path;
    - checks that every reference is in the same commit, already cached, or declared upstream by the client;
    - signs the fingerprint, then writes the narinfos, references and an audit row in a single D1 transaction.
 
-   If a push is interrupted, nothing half-finished becomes visible. Leftover staged NARs are garbage-collected after 24h.
+   If a push is interrupted, nothing half-finished becomes visible. Leftover staged chunks are garbage-collected after 24h.
+
+### Chunking and deduplication
+
+NARs are split with [FastCDC](https://www.usenix.org/conference/atc16/technical-sessions/presentation/xia), as attic does. Chunk boundaries depend on the content, so inserting or changing bytes only changes the chunks around the edit. Chunks are named by the sha256 of their uncompressed bytes and stored once (`chunk/<hash>` in R2), however many NARs use them.
+
+- NARs under 1 MiB are one chunk. Most store paths are small, and splitting them would only add requests.
+- Larger NARs aim for about 64 chunks, with an average chunk size between 256 KiB and 4 MiB. The size is a power of two picked from the NAR's size, so successive versions of a package (about the same size) are split the same way.
+- The Worker serves a NAR at `nar/<narhash>.nar.zst` by streaming its chunks back to back. Concatenated zstd frames are a valid zstd stream, so Nix just sees a zstd-compressed NAR. The narinfo has no `FileHash`: the concatenation has no stable hash, and Nix doesn't need one.
+- Each chunk is one R2 read when the NAR is served. The free plan allows 1,000 reads from Cloudflare services per request, so the Worker caps a NAR at 500 chunks (`maxChunksPerNar` in `/api/v1/info`). A NAR that would need more (larger than about 2 GiB) is stored as one whole chunk, without deduplication.
+
+The Worker can't check that a chunk's name matches its uncompressed content, since that would mean decompressing it. A bad chunk can't get past Nix, though: clients verify the signed `NarHash` of every NAR they download. Pushers are trusted anyway (see Security notes).
+
+`cf-nix-cache stats` shows the effect: `logical_file_bytes` is what the NARs would take stored whole, and `stored_bytes` is what their chunks actually take.
 
 ## Garbage collection
 
@@ -222,7 +238,7 @@ The GC runs daily as a cron trigger, or on demand with `cf-nix-cache gc`. It kee
 - every path pushed or fetched within `GC_RETENTION_DAYS` (default 30);
 - everything those paths reference.
 
-Everything else is deleted: the narinfo first, then the R2 object once no narinfo points at it. Build logs expire after the same retention period. `last_accessed` is updated at most once a day per path, which keeps D1 writes low.
+Everything else is deleted: the narinfo first, then the NAR's manifest once no narinfo uses it, then each chunk once no manifest uses it (and it is past the 24h staging grace period). Build logs expire after the same retention period. `last_accessed` is updated at most once a day per path, which keeps D1 writes low.
 
 ## Security notes
 
@@ -249,6 +265,5 @@ The scripts in `scripts/` enter the dev shell themselves (`scripts/lib/devshell.
 
 - Verifying `sk-ssh-ed25519@openssh.com` (FIDO/YubiKey) signatures in the Worker.
 - Content-addressed derivation realisations (`/realisations/*.doi`).
-- Chunk-level deduplication (attic-style). NARs are deduplicated only by whole-file hash.
 - `.ls` listings.
 - Re-signing all narinfos when the signing key is rotated.

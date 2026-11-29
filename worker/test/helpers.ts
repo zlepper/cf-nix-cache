@@ -129,21 +129,60 @@ export function hashOf(storePath: string): string {
   return storePath.slice("/nix/store/".length, "/nix/store/".length + 32);
 }
 
+export interface TestChunk {
+  bytes: Uint8Array; // stands in for both the uncompressed and the "compressed" bytes
+  hash: string; // nix32 sha256
+}
+
 export interface TestNar {
   bytes: Uint8Array;
-  fileHash: string; // nix32
-  narHash: string; // sha256:nix32 (we treat the bytes as both NAR and "compressed" file in tests)
+  narHash: string; // sha256:nix32
   narSize: number;
+  chunks: TestChunk[];
 }
 
-export async function makeNar(content: string | Uint8Array): Promise<TestNar> {
+export async function makeChunk(bytes: Uint8Array): Promise<TestChunk> {
+  return { bytes, hash: nix32Encode(await sha256(bytes)) };
+}
+
+/**
+ * A NAR split into `chunkCount` roughly equal chunks. The Worker never looks inside chunks, so
+ * tests treat chunk bytes as both the uncompressed and the stored ("compressed") form.
+ */
+export async function makeNar(content: string | Uint8Array, chunkCount = 1): Promise<TestNar> {
   const bytes = typeof content === "string" ? new TextEncoder().encode(content) : content;
-  const digest = await sha256(bytes);
-  return { bytes, fileHash: nix32Encode(digest), narHash: formatSha256(digest), narSize: bytes.length };
+  const step = Math.ceil(bytes.length / chunkCount);
+  const chunks: TestChunk[] = [];
+  for (let off = 0; off < bytes.length; off += step) chunks.push(await makeChunk(bytes.slice(off, off + step)));
+  return { bytes, narHash: formatSha256(await sha256(bytes)), narSize: bytes.length, chunks };
 }
 
+/** A NAR made of the given chunks, in order (chunks may be shared with other NARs). */
+export async function narOf(chunks: TestChunk[]): Promise<TestNar> {
+  const bytes = concatBytes(...chunks.map((c) => c.bytes));
+  return { bytes, narHash: formatSha256(await sha256(bytes)), narSize: bytes.length, chunks };
+}
+
+export function narUrl(nar: TestNar, ext = ".zst"): string {
+  return `/nar/${nar.narHash.slice("sha256:".length)}.nar${ext}`;
+}
+
+export function stageChunk(h: Harness, token: string, chunk: TestChunk, compression = "zstd"): Promise<Response> {
+  return h.call("PUT", `/api/v1/chunk/${chunk.hash}?size=${chunk.bytes.length}&compression=${compression}`, {
+    token,
+    body: chunk.bytes,
+    headers: { "X-File-Sha256": chunk.hash },
+  });
+}
+
+/** Stage every chunk of a NAR; returns the first failed response, or the last one. */
 export async function stage(h: Harness, token: string, nar: TestNar): Promise<Response> {
-  return h.call("PUT", `/api/v1/nar/${nar.fileHash}?compression=zstd`, { token, body: nar.bytes });
+  let res!: Response;
+  for (const chunk of nar.chunks) {
+    res = await stageChunk(h, token, chunk);
+    if (res.status >= 300) return res;
+  }
+  return res;
 }
 
 export function commitEntry(storePath: string, nar: TestNar, references: string[] = [], deriver?: string) {
@@ -153,7 +192,7 @@ export function commitEntry(storePath: string, nar: TestNar, references: string[
     narSize: nar.narSize,
     references,
     deriver: deriver ?? null,
-    fileHash: nar.fileHash,
+    chunks: nar.chunks.map((c) => c.hash),
   };
 }
 
@@ -164,8 +203,9 @@ export async function pushPath(
   storePath: string,
   references: string[] = [],
   upstreamRefs: string[] = [],
+  nar?: TestNar,
 ): Promise<TestNar> {
-  const nar = await makeNar(`nar of ${storePath}`);
+  nar ??= await makeNar(`nar of ${storePath}`);
   const staged = await stage(h, token, nar);
   if (staged.status >= 300) throw new Error(`stage failed: ${staged.status} ${await staged.text()}`);
   const res = await h.call("POST", "/api/v1/commit", {

@@ -4,9 +4,8 @@ CREATE TABLE narinfo (
   store_path    TEXT NOT NULL,              -- /nix/store/<hash>-<name>
   nar_hash      TEXT NOT NULL,              -- sha256:<nix32>
   nar_size      INTEGER NOT NULL,
-  file_hash     TEXT NOT NULL,              -- nix32 sha256 of the compressed file (also the R2 key)
-  file_size     INTEGER NOT NULL,
-  compression   TEXT NOT NULL,
+  file_size     INTEGER NOT NULL,           -- sum of the NAR's compressed chunk sizes
+  compression   TEXT NOT NULL,              -- shared by all of the NAR's chunks
   deriver       TEXT,                       -- basename of the .drv, if known
   ca            TEXT,
   sig           TEXT NOT NULL,              -- <keyname>:<base64 ed25519 signature>
@@ -14,7 +13,7 @@ CREATE TABLE narinfo (
   created_at    INTEGER NOT NULL,           -- unix seconds
   last_accessed INTEGER NOT NULL            -- unix seconds, bumped at most daily
 );
-CREATE INDEX narinfo_file_hash ON narinfo(file_hash);
+CREATE INDEX narinfo_nar_hash ON narinfo(nar_hash);
 CREATE INDEX narinfo_last_accessed ON narinfo(last_accessed);
 
 -- References of committed paths. ref_hash may point at a path that only exists upstream.
@@ -26,15 +25,28 @@ CREATE TABLE refs (
 );
 CREATE INDEX refs_ref_hash ON refs(ref_hash);
 
--- NAR files present in R2. A NAR with no narinfo pointing at it is "staged":
--- invisible to the cache protocol and garbage collected after a grace period.
-CREATE TABLE nars (
-  file_hash   TEXT PRIMARY KEY,
-  r2_key      TEXT NOT NULL,
-  file_size   INTEGER NOT NULL,
+-- Content-defined chunks of NARs, one R2 object each. Each chunk is compressed on its own (one
+-- zstd frame), so a NAR is served by concatenating its chunks. A chunk that no manifest
+-- references is "staged": invisible to the cache protocol and garbage collected after a grace
+-- period.
+CREATE TABLE chunks (
+  hash        TEXT PRIMARY KEY,             -- nix32 sha256 of the uncompressed bytes
+  r2_key      TEXT NOT NULL,                -- chunk/<hash>
+  size        INTEGER NOT NULL,             -- uncompressed
+  file_size   INTEGER NOT NULL,             -- compressed (the R2 object)
   compression TEXT NOT NULL,
   created_at  INTEGER NOT NULL
-);
+) WITHOUT ROWID;
+
+-- NAR manifests: the ordered chunks of each NAR. Written at commit, and shared by every narinfo
+-- with the same nar_hash.
+CREATE TABLE nar_chunks (
+  nar_hash   TEXT NOT NULL,                 -- sha256:<nix32>, as in narinfo.nar_hash
+  seq        INTEGER NOT NULL,
+  chunk_hash TEXT NOT NULL,
+  PRIMARY KEY (nar_hash, seq)
+) WITHOUT ROWID;
+CREATE INDEX nar_chunks_chunk ON nar_chunks(chunk_hash);
 
 -- SSH keys enrolled in addition to the GitHub user's keys (e.g. host keys).
 CREATE TABLE keys (

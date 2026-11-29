@@ -5,14 +5,16 @@
 #   2. enroll a throwaway SSH key (via an admin token minted from the test secret)
 #   3. build a path that references a local dep and hello (which is on cache.nixos.org)
 #   4. push it: hello must be skipped, the rest uploaded, signed and pinned
-#   5. substitute it into a fresh chroot store with nix, using netrc auth, from
-#      our cache + cache.nixos.org, with signature checking on
-#   6. plan walks through a trivial wrapper (like a NixOS toplevel) and lists only the
+#   5. push two paths that share 8 MiB of data: the second must reuse its chunks
+#   6. substitute all of it into a fresh chroot store with nix, using netrc auth, from
+#      our cache + cache.nixos.org, with signature checking on (multi-chunk NARs arrive as
+#      concatenated zstd frames)
+#   7. plan walks through a trivial wrapper (like a NixOS toplevel) and lists only the
 #      package that is missing everywhere; pin-roots pins the cached packages through one
 #      synthetic store path, which nix substitutes (closure included) with signatures on
-#   7. a dead SSH agent must not break pushing with a cached token, and a failed
+#   8. a dead SSH agent must not break pushing with a cached token, and a failed
 #      login must not touch the netrc
-#   8. GC with 0 days retention keeps the pinned closures and drops the rest
+#   9. GC with 0 days retention keeps the pinned closures and drops the rest
 set -euo pipefail
 source "$(dirname "$0")/lib/devshell.sh"
 
@@ -90,6 +92,10 @@ in rec {
   top = pkgs.runCommand "e2e-top-$rand" {} "mkdir \$out; ln -s \${dep} \$out/dep; ln -s \${pkgs.hello} \$out/hello";
   other = pkgs.writeText "e2e-other-$rand" "other $rand";
   fresh = pkgs.runCommand "e2e-fresh-$rand" {} "echo fresh $rand > \$out";
+  # Two paths sharing 8 MiB of incompressible data (copied, so blob is in neither closure).
+  blob = pkgs.runCommand "e2e-blob-$rand" {} "head -c 8388608 /dev/urandom > \$out";
+  bigA = pkgs.runCommand "e2e-big-a-$rand" {} "mkdir \$out; cp \${blob} \$out/data; echo a > \$out/a";
+  bigB = pkgs.runCommand "e2e-big-b-$rand" {} "mkdir \$out; cp \${blob} \$out/data; echo 'b differs' > \$out/b";
   # A trivial wrapper, like the NixOS toplevel: plan walks through it, CI never builds it.
   host = pkgs.runCommandLocal "e2e-host-$rand" {} "mkdir \$out; ln -s \${top} \$out/top; ln -s \${fresh} \$out/fresh";
 }
@@ -120,14 +126,27 @@ narinfo_status() { curl -s -o /dev/null -w '%{http_code}' -u "x:$read_token" "$u
 step "pushing again is a no-op"
 "$cli" --url "$url" push "${creds[@]}" "$top" 2>&1 | grep -q "0 to push" || fail "second push re-uploaded"
 
+step "chunk deduplication: a second path sharing 8 MiB with the first uploads little"
+stored_bytes() { CF_NIX_CACHE_TOKEN="$admin_token" "$cli" --url "$url" stats | jq .stored_bytes; }
+bigA="$(build bigA)"
+bigB="$(build bigB)"
+"$cli" --url "$url" push "${creds[@]}" "$bigA" >"$tmp/push-a.log" 2>&1 || { cat "$tmp/push-a.log"; fail "push bigA"; }
+before="$(stored_bytes)"
+"$cli" --url "$url" push "${creds[@]}" "$bigB" >"$tmp/push-b.log" 2>&1 || { cat "$tmp/push-b.log"; fail "push bigB"; }
+grep "already stored" "$tmp/push-b.log"
+growth=$(($(stored_bytes) - before))
+echo "second push grew R2 by $growth bytes"
+[ "$growth" -lt $((1024 * 1024)) ] || fail "second push stored $growth bytes; its 8 MiB of shared data should have been deduplicated"
+
 step "substituting into a fresh store via netrc auth, our cache + cache.nixos.org, signatures required"
 "$cli" --url "$url" login --scope read "${creds[@]}" --no-cache --netrc "$tmp/netrc"
-nix-store --store "$tmp/root" --realise "$top" \
+nix-store --store "$tmp/root" --realise "$top" "$bigA" "$bigB" \
   --option substituters "$url https://cache.nixos.org" \
   --option trusted-public-keys "$pubkey cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=" \
   --option netrc-file "$tmp/netrc" \
   --option require-sigs true >"$tmp/realise.log" 2>&1 || { cat "$tmp/realise.log"; fail "substitution failed"; }
 [ "$(cat "$tmp/root$dep")" = "$rand" ] || fail "substituted dep has wrong content"
+cmp -s "$tmp/root$bigB/data" "$bigB/data" || fail "substituted multi-chunk NAR has wrong content"
 echo "substituted $top into $tmp/root"
 
 step "plan: walk trivial derivations, build only packages missing everywhere"
@@ -172,7 +191,9 @@ grep -q "SSH agent" "$tmp/login-fail.log" || fail "login failure should explain 
 
 step "GC with 0 days retention keeps the pinned closure only"
 CF_NIX_CACHE_TOKEN="$admin_token" "$cli" --url "$url" gc --dry-run --retention-days 0 | tee "$tmp/gc-dry.json"
-[ "$(jq .paths "$tmp/gc-dry.json")" = 1 ] || fail "dry run should report exactly one collectable path"
+[ "$(jq .paths "$tmp/gc-dry.json")" = 3 ] || fail "dry run should report exactly three collectable paths (other, bigA, bigB)"
+# Their chunks stay for the 24h staging grace period, which retention doesn't shorten.
+[ "$(jq .manifests "$tmp/gc-dry.json")" = 3 ] || fail "dry run should report three collectable NAR manifests"
 CF_NIX_CACHE_TOKEN="$admin_token" "$cli" --url "$url" gc --retention-days 0 >/dev/null
 [ "$(narinfo_status "$top")" = 200 ] || fail "pinned top was collected"
 [ "$(narinfo_status "$dep")" = 200 ] || fail "dep of pinned top was collected"

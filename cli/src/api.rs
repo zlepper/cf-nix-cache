@@ -8,7 +8,11 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::chunk::Chunk;
+
 const RETRIES: u32 = 4;
+/// Used when the cache doesn't advertise maxChunksPerNar.
+const DEFAULT_MAX_CHUNKS: usize = 500;
 
 #[derive(Clone)]
 pub struct Api {
@@ -73,7 +77,8 @@ pub struct CommitPath {
     pub references: Vec<String>,
     pub deriver: Option<String>,
     pub ca: Option<String>,
-    pub file_hash: String,
+    /// Chunk hashes, in order.
+    pub chunks: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,51 +240,66 @@ impl Api {
         Ok(r.missing)
     }
 
-    pub async fn put_nar_file(&self, file_hash: &str, compression: &str, path: &std::path::Path, size: u64) -> Result<UploadResult> {
+    /// The most chunks the cache accepts for one NAR.
+    pub async fn max_chunks_per_nar(&self) -> Result<usize> {
+        let info = self.info().await?;
+        Ok(info.get("maxChunksPerNar").and_then(Value::as_u64).map_or(DEFAULT_MAX_CHUNKS, |n| n as usize))
+    }
+
+    /// Which of these chunk hashes the cache doesn't have yet.
+    pub async fn missing_chunks(&self, hashes: &[String]) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Missing {
+            missing: Vec<String>,
+        }
+        let r: Missing = self
+            .json("querying missing chunks", Method::POST, "api/v1/chunks/missing", Some(json!({ "hashes": hashes })))
+            .await?;
+        Ok(r.missing)
+    }
+
+    /// Upload one chunk, whose compressed frame is at `chunk.offset` in `file`, in one request.
+    pub async fn put_chunk(&self, chunk: &Chunk, compression: &str, file: &std::path::Path) -> Result<UploadResult> {
+        let path = format!("api/v1/chunk/{}?size={}&compression={compression}", chunk.hash, chunk.size);
         let res = self
-            .send("uploading NAR", || async move {
-                let file = tokio::fs::File::open(path).await?;
-                Ok(self
-                    .request(Method::PUT, &format!("api/v1/nar/{file_hash}?compression={compression}"))?
-                    .header(reqwest::header::CONTENT_LENGTH, size)
-                    .header(reqwest::header::CONTENT_TYPE, "application/x-nix-nar")
-                    .body(reqwest::Body::from(file)))
+            .send("uploading chunk", || {
+                let path = path.clone();
+                async move {
+                    let data = read_range(file, chunk.offset, chunk.file_size).await?;
+                    Ok(self
+                        .request(Method::PUT, &path)?
+                        .header(reqwest::header::CONTENT_LENGTH, data.len())
+                        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                        .header("X-File-Sha256", &chunk.file_hash)
+                        .body(data))
+                }
             })
             .await?;
         Ok(res.json().await?)
     }
 
-    pub async fn create_upload(&self, file_hash: &str, compression: &str) -> Result<UploadResult> {
-        self.json(
-            "starting multipart upload",
-            Method::POST,
-            "api/v1/uploads",
-            Some(json!({ "fileHash": file_hash, "compression": compression })),
-        )
-        .await
+    pub async fn create_upload(&self, chunk_hash: &str) -> Result<UploadResult> {
+        let path = format!("api/v1/chunk/{chunk_hash}/uploads");
+        self.json("starting multipart upload", Method::POST, &path, None).await
     }
 
     /// Upload bytes `offset..offset+len` of the spooled file as one part. Each attempt
     /// re-reads the range, so retries don't keep an extra copy in memory.
     pub async fn upload_part(
         &self,
-        file_hash: &str,
+        chunk_hash: &str,
         upload_id: &str,
         part: u32,
         file: &std::path::Path,
         offset: u64,
         len: u64,
     ) -> Result<UploadedPart> {
-        use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        let path = format!("api/v1/uploads/{file_hash}/{}/parts/{part}", encode_path_segment(upload_id));
+        let path = format!("api/v1/chunk/{chunk_hash}/uploads/{}/parts/{part}", encode_path_segment(upload_id));
         let res = self
             .send("uploading part", || {
                 let path = path.clone();
                 async move {
-                    let mut f = tokio::fs::File::open(file).await?;
-                    f.seek(std::io::SeekFrom::Start(offset)).await?;
-                    let mut data = Vec::with_capacity(len as usize);
-                    f.take(len).read_to_end(&mut data).await?;
+                    let data = read_range(file, offset, len).await?;
                     Ok(self
                         .request(Method::PUT, &path)?
                         .header(reqwest::header::CONTENT_LENGTH, data.len())
@@ -292,24 +312,23 @@ impl Api {
 
     pub async fn complete_upload(
         &self,
-        file_hash: &str,
+        chunk: &Chunk,
         upload_id: &str,
         compression: &str,
-        file_size: u64,
         parts: &[UploadedPart],
     ) -> Result<UploadResult> {
-        let path = format!("api/v1/uploads/{file_hash}/{}/complete", encode_path_segment(upload_id));
+        let path = format!("api/v1/chunk/{}/uploads/{}/complete", chunk.hash, encode_path_segment(upload_id));
         self.json(
             "completing multipart upload",
             Method::POST,
             &path,
-            Some(json!({ "parts": parts, "compression": compression, "fileSize": file_size })),
+            Some(json!({ "parts": parts, "compression": compression, "fileSize": chunk.file_size, "size": chunk.size })),
         )
         .await
     }
 
-    pub async fn abort_upload(&self, file_hash: &str, upload_id: &str) -> Result<()> {
-        let path = format!("api/v1/uploads/{file_hash}/{}", encode_path_segment(upload_id));
+    pub async fn abort_upload(&self, chunk_hash: &str, upload_id: &str) -> Result<()> {
+        let path = format!("api/v1/chunk/{chunk_hash}/uploads/{}", encode_path_segment(upload_id));
         self.send("aborting upload", || async { self.request(Method::DELETE, &path) }).await?;
         Ok(())
     }
@@ -399,6 +418,19 @@ impl Api {
     pub async fn audit(&self, limit: u32) -> Result<Value> {
         self.json("audit log", Method::GET, &format!("api/v1/admin/audit?limit={limit}"), None).await
     }
+}
+
+/// Bytes `offset..offset+len` of a file.
+async fn read_range(file: &std::path::Path, offset: u64, len: u64) -> Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut f = tokio::fs::File::open(file).await?;
+    f.seek(std::io::SeekFrom::Start(offset)).await?;
+    let mut data = Vec::with_capacity(len as usize);
+    f.take(len).read_to_end(&mut data).await?;
+    if data.len() as u64 != len {
+        anyhow::bail!("{} is shorter than expected", file.display());
+    }
+    Ok(data)
 }
 
 /// Percent-encode a value for use as a single URL path segment.

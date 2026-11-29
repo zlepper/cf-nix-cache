@@ -6,14 +6,13 @@
 //! signed and served like any other path, and `nix-store -r <path>` on a machine fetches the whole
 //! closure in one go. Pinning it keeps that closure alive through GC.
 
-use std::io::Write;
-
 use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
 
 use crate::api::{Api, CommitPath};
+use crate::chunk::{self, SpooledNar};
 use crate::nix32;
-use crate::store;
+use crate::{push, store};
 
 /// `makeStorePath` from Nix: the store path for `type:sha256:<hex>:/nix/store:<name>`.
 fn make_store_path(kind: &str, hash: &[u8; 32], name: &str) -> String {
@@ -77,20 +76,18 @@ pub async fn pin_roots(api: &Api, name: &str, roots: &[String]) -> Result<String
     let contents = roots.join("\n") + "\n";
     let path = text_store_path(&format!("cf-nix-cache-pin-{name}"), contents.as_bytes(), &roots);
     let nar = nar_of_file(contents.as_bytes());
-    let compressed = zstd::encode_all(&nar[..], 6)?;
-    let file_hash = nix32::encode(&Sha256::digest(&compressed));
-    let mut file = tempfile::NamedTempFile::new()?;
-    file.write_all(&compressed)?;
-    file.flush()?;
-    api.put_nar_file(&file_hash, crate::push::COMPRESSION, file.path(), compressed.len() as u64).await?;
+    let (file, spool) = tempfile::NamedTempFile::new()?.into_parts();
+    let (chunks, nar_hash, _) = chunk::chunk_into(&nar[..], nar.len() as u64, 6, api.max_chunks_per_nar().await?, file)?;
+    let spooled = SpooledNar { file: spool, chunks };
+    push::upload_nar(api, &spooled, &push::UploadSlots::default()).await?;
     let entry = CommitPath {
         store_path: path.clone(),
-        nar_hash: format!("sha256:{}", nix32::encode(&Sha256::digest(&nar))),
+        nar_hash: format!("sha256:{}", nix32::encode(&nar_hash)),
         nar_size: nar.len() as u64,
         references: roots.clone(),
         deriver: None,
         ca: Some(format!("text:sha256:{}", nix32::encode(&Sha256::digest(contents.as_bytes())))),
-        file_hash,
+        chunks: spooled.chunks.iter().map(|c| c.hash.clone()).collect(),
     };
     api.commit(&[entry], &[]).await?;
     api.set_pin(name, std::slice::from_ref(&path)).await?;

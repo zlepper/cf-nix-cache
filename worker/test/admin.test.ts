@@ -48,7 +48,7 @@ describe("admin", () => {
     await h.call("PUT", "/api/v1/pins/main", { token: push, json: { storePaths: [path] } });
 
     const stats = await (await h.call("GET", "/api/v1/admin/stats", { token: admin })).json();
-    expect(stats).toMatchObject({ paths: 1, files: 1, stored_bytes: nar.bytes.length, staged_files: 0, pins: 1 });
+    expect(stats).toMatchObject({ paths: 1, chunks: 1, stored_bytes: nar.bytes.length, staged_chunks: 0, pins: 1 });
 
     const pins = await (await h.call("GET", "/api/v1/pins", { token: push })).json<{ pins: { name: string; paths: number }[] }>();
     expect(pins.pins).toMatchObject([{ name: "main", paths: 1 }]);

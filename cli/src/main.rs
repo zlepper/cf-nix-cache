@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod chunk;
 mod netrc;
 mod nix32;
 mod plan;

@@ -4,7 +4,7 @@ import { beforeEach } from "vitest";
 
 await applyD1Migrations(env.DB, env.TEST_MIGRATIONS);
 
-const TABLES = ["refs", "narinfo", "nars", "keys", "pin_paths", "pins", "logs", "audit"];
+const TABLES = ["refs", "narinfo", "nar_chunks", "chunks", "keys", "pin_paths", "pins", "logs", "audit"];
 
 // Every test starts from an empty cache, independent of execution order.
 beforeEach(async () => {

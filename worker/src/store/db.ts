@@ -82,7 +82,6 @@ interface NarInfoRow {
   store_path: string;
   nar_hash: string;
   nar_size: number;
-  file_hash: string;
   file_size: number;
   compression: string;
   deriver: string | null;
@@ -106,7 +105,6 @@ export async function getNarInfo(
       storePath: r.store_path,
       narHash: r.nar_hash,
       narSize: r.nar_size,
-      fileHash: r.file_hash,
       fileSize: r.file_size,
       compression: r.compression,
       references: (refs.results as { ref_name: string }[]).map((x) => x.ref_name),
@@ -140,15 +138,48 @@ export function existingPaths(db: D1Database, hashes: string[]): Promise<Set<str
   );
 }
 
-/** A NAR is only served once some narinfo points at it; staged NARs stay invisible. */
-export function committedNar(db: D1Database, fileHash: string): Promise<NarRow | null> {
-  return db
+export interface NarChunk {
+  r2_key: string;
+  file_size: number;
+  compression: string;
+}
+
+/**
+ * The chunks of a committed NAR, in order; empty if there is none. Manifests are only written by
+ * commits, so staged chunks stay invisible.
+ */
+export async function narChunks(db: D1Database, narHash: string): Promise<NarChunk[]> {
+  const { results } = await db
     .prepare(
-      `SELECT n.* FROM nars n WHERE n.file_hash = ?
-         AND EXISTS (SELECT 1 FROM narinfo i WHERE i.file_hash = n.file_hash)`,
+      `SELECT c.r2_key, c.file_size, c.compression
+       FROM nar_chunks m JOIN chunks c ON c.hash = m.chunk_hash
+       WHERE m.nar_hash = ? ORDER BY m.seq`,
     )
-    .bind(fileHash)
-    .first<NarRow>();
+    .bind(narHash)
+    .all<NarChunk>();
+  return results;
+}
+
+export interface NarFile {
+  fileSize: number;
+  compression: string;
+}
+
+/** The served file (size and compression) of each of these NARs that already has a manifest. */
+export async function existingManifests(db: D1Database, narHashes: string[]): Promise<Map<string, NarFile>> {
+  const out = new Map<string, NarFile>();
+  for (const chunk of jsonChunks(narHashes)) {
+    const { results } = await db
+      .prepare(
+        `SELECT m.nar_hash, SUM(c.file_size) AS file_size, MIN(c.compression) AS compression
+         FROM nar_chunks m JOIN chunks c ON c.hash = m.chunk_hash
+         WHERE m.nar_hash IN (SELECT value FROM json_each(?)) GROUP BY m.nar_hash`,
+      )
+      .bind(chunk)
+      .all<{ nar_hash: string; file_size: number; compression: string }>();
+    for (const r of results) out.set(r.nar_hash, { fileSize: r.file_size, compression: r.compression });
+  }
+  return out;
 }
 
 export interface NewNarInfo {
@@ -156,7 +187,6 @@ export interface NewNarInfo {
   storePath: string;
   narHash: string;
   narSize: number;
-  fileHash: string;
   fileSize: number;
   compression: string;
   deriver: string | null;
@@ -165,10 +195,15 @@ export interface NewNarInfo {
   references: { hash: string; name: string }[];
 }
 
-/** Insert narinfos, their references and an audit row in one transactional batch. */
+/**
+ * Insert narinfos, their references, NAR manifests and an audit row in one transactional batch.
+ * A manifest is only written if its NAR has none yet; each one is inserted by a single statement,
+ * so concurrent commits of the same NAR can never interleave two different chunkings.
+ */
 export async function insertNarInfos(
   db: D1Database,
   rows: NewNarInfo[],
+  manifests: Map<string, string[]>,
   actor: string,
   now: number,
 ): Promise<void> {
@@ -178,7 +213,6 @@ export async function insertNarInfos(
     p: r.storePath,
     nh: r.narHash,
     ns: r.narSize,
-    fh: r.fileHash,
     fs: r.fileSize,
     c: r.compression,
     d: r.deriver,
@@ -189,9 +223,9 @@ export async function insertNarInfos(
     stmts.push(
       db
         .prepare(
-          `INSERT OR IGNORE INTO narinfo (hash, store_path, nar_hash, nar_size, file_hash, file_size,
+          `INSERT OR IGNORE INTO narinfo (hash, store_path, nar_hash, nar_size, file_size,
              compression, deriver, ca, sig, pushed_by, created_at, last_accessed)
-           SELECT value->>'h', value->>'p', value->>'nh', value->>'ns', value->>'fh', value->>'fs',
+           SELECT value->>'h', value->>'p', value->>'nh', value->>'ns', value->>'fs',
                   value->>'c', value->>'d', value->>'ca', value->>'s', ?2, ?3, ?3
            FROM json_each(?1)`,
         )
@@ -209,41 +243,78 @@ export async function insertNarInfos(
         .bind(chunk),
     );
   }
+  // One JSON row per NAR, so jsonChunks never splits a manifest across statements.
+  const manifestRows = [...manifests].map(([n, c]) => ({ n, c }));
+  for (const chunk of jsonChunks(manifestRows)) {
+    stmts.push(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO nar_chunks (nar_hash, seq, chunk_hash)
+           SELECT m.value->>'n', c.key, c.value FROM json_each(?1) m, json_each(m.value->'c') c
+           WHERE NOT EXISTS (SELECT 1 FROM nar_chunks x WHERE x.nar_hash = m.value->>'n')`,
+        )
+        .bind(chunk),
+    );
+  }
   stmts.push(auditStmt(db, now, actor, "commit", { count: rows.length, paths: rows.map((r) => r.storePath) }));
   await db.batch(stmts);
 }
 
-// ---------------------------------------------------------------- nars
+// ---------------------------------------------------------------- chunks
 
-export interface NarRow {
-  file_hash: string;
+export interface ChunkRow {
+  hash: string;
   r2_key: string;
+  size: number;
   file_size: number;
   compression: string;
   created_at: number;
 }
 
-export async function getNars(db: D1Database, fileHashes: string[]): Promise<Map<string, NarRow>> {
-  const out = new Map<string, NarRow>();
-  for (const chunk of jsonChunks(fileHashes)) {
+export async function getChunks(db: D1Database, hashes: string[]): Promise<Map<string, ChunkRow>> {
+  const out = new Map<string, ChunkRow>();
+  for (const chunk of jsonChunks(hashes)) {
     const { results } = await db
-      .prepare("SELECT * FROM nars WHERE file_hash IN (SELECT value FROM json_each(?))")
+      .prepare("SELECT * FROM chunks WHERE hash IN (SELECT value FROM json_each(?))")
       .bind(chunk)
-      .all<NarRow>();
-    for (const r of results) out.set(r.file_hash, r);
+      .all<ChunkRow>();
+    for (const r of results) out.set(r.hash, r);
   }
   return out;
 }
 
-/** Record a staged NAR. Re-staging refreshes created_at so GC's grace period restarts. */
-export async function upsertNar(db: D1Database, nar: Omit<NarRow, "created_at">, now: number): Promise<void> {
+/** Record a stored chunk. Re-staging refreshes created_at so GC's grace period restarts. */
+export async function upsertChunk(db: D1Database, chunk: Omit<ChunkRow, "created_at">, now: number): Promise<void> {
   await db
     .prepare(
-      `INSERT INTO nars (file_hash, r2_key, file_size, compression, created_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (file_hash) DO UPDATE SET created_at = excluded.created_at`,
+      `INSERT INTO chunks (hash, r2_key, size, file_size, compression, created_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT (hash) DO UPDATE SET created_at = excluded.created_at`,
     )
-    .bind(nar.file_hash, nar.r2_key, nar.file_size, nar.compression, now)
+    .bind(chunk.hash, chunk.r2_key, chunk.size, chunk.file_size, chunk.compression, now)
     .run();
+}
+
+/**
+ * Which of these chunks are stored? Present chunks that no manifest references yet get their GC
+ * grace period restarted, so they survive until the push that just found them commits. Chunks in
+ * a manifest are left alone, which keeps D1 writes proportional to what is actually at risk.
+ */
+export async function presentChunks(db: D1Database, hashes: string[], now: number): Promise<Set<string>> {
+  const found = new Set<string>();
+  for (const chunk of jsonChunks(hashes)) {
+    const [, present] = await db.batch([
+      db
+        .prepare(
+          `UPDATE chunks SET created_at = ?1
+           WHERE created_at < ?2 AND hash IN (SELECT value FROM json_each(?3))
+             AND NOT EXISTS (SELECT 1 FROM nar_chunks m WHERE m.chunk_hash = chunks.hash)`,
+        )
+        .bind(now, now - 3600, chunk),
+      db.prepare("SELECT hash FROM chunks WHERE hash IN (SELECT value FROM json_each(?))").bind(chunk),
+    ]);
+    for (const r of present.results as { hash: string }[]) found.add(r.hash);
+  }
+  return found;
 }
 
 // ---------------------------------------------------------------- pins
@@ -316,16 +387,21 @@ export async function listAudit(db: D1Database, limit: number): Promise<unknown[
 
 // ---------------------------------------------------------------- stats
 
+/**
+ * `logical_file_bytes` is what the committed NARs would take stored whole (compressed);
+ * `stored_bytes` is what their deduplicated chunks actually take in R2.
+ */
 export async function stats(db: D1Database): Promise<Record<string, number>> {
   const row = await db
     .prepare(
       `SELECT
          (SELECT COUNT(*) FROM narinfo) AS paths,
          (SELECT COALESCE(SUM(nar_size), 0) FROM narinfo) AS nar_bytes,
-         (SELECT COUNT(*) FROM nars) AS files,
-         (SELECT COALESCE(SUM(file_size), 0) FROM nars) AS stored_bytes,
-         (SELECT COUNT(*) FROM nars n WHERE NOT EXISTS
-            (SELECT 1 FROM narinfo i WHERE i.file_hash = n.file_hash)) AS staged_files,
+         (SELECT COALESCE(SUM(file_size), 0) FROM narinfo) AS logical_file_bytes,
+         (SELECT COUNT(*) FROM chunks) AS chunks,
+         (SELECT COALESCE(SUM(file_size), 0) FROM chunks) AS stored_bytes,
+         (SELECT COUNT(*) FROM chunks c WHERE NOT EXISTS
+            (SELECT 1 FROM nar_chunks m WHERE m.chunk_hash = c.hash)) AS staged_chunks,
          (SELECT COUNT(*) FROM pins) AS pins,
          (SELECT COUNT(*) FROM keys) AS enrolled_keys,
          (SELECT COUNT(*) FROM logs) AS logs`,

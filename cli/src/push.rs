@@ -1,27 +1,29 @@
-//! `push`: resolve closure → drop upstream/cached paths → stage NARs in parallel → commit.
+//! `push`: resolve closure → drop upstream/cached paths → chunk NARs and upload the chunks the
+//! cache lacks, in parallel → commit.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use crate::api::{Api, CommitPath};
-use crate::nix32;
+use crate::chunk::{self, Chunk, SpooledNar};
 use crate::store::{self, PathInfo};
 
-/// Above this compressed size, upload in parts (Cloudflare caps request bodies at 100 MB).
+/// Above this compressed size, upload in parts (Cloudflare caps request bodies at 100 MB). Only
+/// a NAR too large to chunk finely enough ends up as a chunk this big.
 pub const SINGLE_UPLOAD_LIMIT: u64 = 90 * 1024 * 1024;
 /// Multipart part size. R2 requires equal-sized parts (except the last) of at least 5 MiB.
 pub const PART_SIZE: u64 = 32 * 1024 * 1024;
 const COMMIT_CHUNK: usize = 200;
 /// Multipart parts uploading at once across all NARs; each is held in memory (PART_SIZE).
 const MAX_PARALLEL_PARTS: usize = 8;
+/// Chunks uploading at once across all NARs; each is held in memory (at most 16 MiB).
+const MAX_PARALLEL_CHUNKS: usize = 16;
 const MISSING_CHUNK: usize = 1000;
 pub const COMPRESSION: &str = "zstd";
 
@@ -41,9 +43,12 @@ pub struct PushReport {
     pub closure: usize,
     pub upstream: usize,
     pub already_cached: usize,
-    pub uploaded: usize,
-    pub uploaded_bytes: u64,
     pub nar_bytes: u64,
+    pub chunks: usize,
+    pub uploaded_chunks: usize,
+    pub uploaded_bytes: u64,
+    /// Compressed bytes of chunks the cache already had.
+    pub deduplicated_bytes: u64,
     pub committed: usize,
     pub timings: Timings,
 }
@@ -69,7 +74,7 @@ impl std::fmt::Display for Timings {
         let s = |d: Duration| format!("{:.1}s", d.as_secs_f64());
         write!(
             f,
-            "closure {}, upstream check {}, missing {}, staging {} (per-NAR sums: dump+compress {}, upload {}, logs {}), commit {}, pin {}",
+            "closure {}, upstream check {}, missing {}, staging {} (per-NAR sums: dump+chunk+compress {}, upload {}, logs {}), commit {}, pin {}",
             s(self.closure),
             s(self.upstream),
             s(self.missing),
@@ -90,93 +95,44 @@ impl std::fmt::Display for Timings {
 /// Per-NAR result of the staging phase.
 struct Staged {
     path: String,
-    file_hash: String,
-    size: u64,
+    chunks: Vec<String>,
     nar_size: u64,
-    stored: bool,
+    uploaded: Uploaded,
     spool: Duration,
     upload: Duration,
     log: Duration,
 }
 
-struct HashingWriter<W: Write> {
-    inner: W,
-    hasher: Sha256,
-    count: u64,
+/// What uploading a NAR's chunks transferred, and what the cache already had.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Uploaded {
+    pub chunks: usize,
+    pub bytes: u64,
+    pub deduplicated_bytes: u64,
 }
 
-impl<W: Write> Write for HashingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        self.count += n as u64;
-        Ok(n)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
+/// Shared limits on concurrent uploads.
+#[derive(Clone)]
+pub struct UploadSlots {
+    chunks: Arc<Semaphore>,
+    parts: Arc<Semaphore>,
+}
+
+impl Default for UploadSlots {
+    fn default() -> Self {
+        Self { chunks: Arc::new(Semaphore::new(MAX_PARALLEL_CHUNKS)), parts: Arc::new(Semaphore::new(MAX_PARALLEL_PARTS)) }
     }
 }
 
-pub struct Spooled {
-    pub file: tempfile::TempPath,
-    pub file_hash: String, // nix32
-    pub size: u64,
-}
-
-/// Dump `info.path` as a NAR, verify it against the store's narHash, and write it
-/// zstd-compressed to a temp file while hashing the compressed bytes.
-pub fn spool(info: &PathInfo, level: i32, tmpdir: Option<&Path>) -> Result<Spooled> {
-    let expected = nix32::parse_sha256(&info.nar_hash).with_context(|| format!("narHash of {}", info.path))?;
-    let tmp = match tmpdir {
-        Some(d) => tempfile::NamedTempFile::new_in(d)?,
-        None => tempfile::NamedTempFile::new()?,
-    };
-    let (file, path) = tmp.into_parts();
-    let writer = HashingWriter { inner: BufWriter::with_capacity(1 << 20, file), hasher: Sha256::new(), count: 0 };
-    let mut encoder = zstd::Encoder::new(writer, level)?;
-
-    let mut child = store::dump_nar(&info.path)?;
-    let mut nar = child.stdout.take().expect("stdout piped");
-    let mut nar_hasher = Sha256::new();
-    let mut nar_size = 0u64;
-    let mut buf = vec![0u8; 1 << 18];
-    loop {
-        let n = nar.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        nar_hasher.update(&buf[..n]);
-        nar_size += n as u64;
-        encoder.write_all(&buf[..n])?;
-    }
-    let mut stderr = String::new();
-    if let Some(mut e) = child.stderr.take() {
-        let _ = e.read_to_string(&mut stderr);
-    }
-    let status = child.wait()?;
-    if !status.success() {
-        bail!("nix-store --dump {} failed: {}", info.path, stderr.trim());
-    }
-    if nar_hasher.finalize().as_slice() != expected || nar_size != info.nar_size {
-        bail!("{} does not match its recorded narHash/narSize; run `nix-store --verify --check-contents`", info.path);
-    }
-
-    let mut writer = encoder.finish()?;
-    writer.flush()?;
-    let file_hash = nix32::encode(&writer.hasher.finalize());
-    Ok(Spooled { file: path, file_hash, size: writer.count })
-}
-
-/// Upload a spooled NAR (single request or multipart). Returns false if the cache already had it.
-/// Multipart parts upload in parallel, bounded by `part_slots` across all NARs (each in-flight
-/// part is held in memory).
-pub async fn upload(api: &Api, spooled: &Spooled, part_slots: &Arc<Semaphore>) -> Result<bool> {
-    let path: &Path = spooled.file.as_ref();
-    if spooled.size <= SINGLE_UPLOAD_LIMIT {
-        let r = api.put_nar_file(&spooled.file_hash, COMPRESSION, path, spooled.size).await?;
+/// Upload one chunk (single request, or multipart if it's huge). Returns false if the cache
+/// already had it.
+pub async fn upload_chunk(api: &Api, chunk: &Chunk, file: &Path, slots: &UploadSlots) -> Result<bool> {
+    if chunk.file_size <= SINGLE_UPLOAD_LIMIT {
+        let _slot = slots.chunks.acquire().await?;
+        let r = api.put_chunk(chunk, COMPRESSION, file).await?;
         return Ok(r.status != "exists");
     }
-    let created = api.create_upload(&spooled.file_hash, COMPRESSION).await?;
+    let created = api.create_upload(&chunk.hash).await?;
     let Some(upload_id) = created.upload_id else {
         return Ok(false); // status "exists"
     };
@@ -184,13 +140,14 @@ pub async fn upload(api: &Api, spooled: &Spooled, part_slots: &Arc<Semaphore>) -
         let mut tasks = JoinSet::new();
         let mut offset = 0u64;
         let mut number = 1u32;
-        while offset < spooled.size {
-            let len = PART_SIZE.min(spooled.size - offset);
-            let (api, slots, file_hash, upload_id, path) =
-                (api.clone(), part_slots.clone(), spooled.file_hash.clone(), upload_id.clone(), path.to_path_buf());
+        while offset < chunk.file_size {
+            let len = PART_SIZE.min(chunk.file_size - offset);
+            let (api, slots, hash, upload_id, file) =
+                (api.clone(), slots.parts.clone(), chunk.hash.clone(), upload_id.clone(), file.to_path_buf());
+            let start = chunk.offset + offset;
             tasks.spawn(async move {
                 let _slot = slots.acquire_owned().await?;
-                api.upload_part(&file_hash, &upload_id, number, &path, offset, len).await
+                api.upload_part(&hash, &upload_id, number, &file, start, len).await
             });
             offset += len;
             number += 1;
@@ -200,14 +157,56 @@ pub async fn upload(api: &Api, spooled: &Spooled, part_slots: &Arc<Semaphore>) -
             parts.push(part??);
         }
         parts.sort_by_key(|p| p.part_number);
-        api.complete_upload(&spooled.file_hash, &upload_id, COMPRESSION, spooled.size, &parts).await
+        api.complete_upload(chunk, &upload_id, COMPRESSION, &parts).await
     }
     .await;
     if let Err(e) = result {
-        let _ = api.abort_upload(&spooled.file_hash, &upload_id).await;
+        let _ = api.abort_upload(&chunk.hash, &upload_id).await;
         return Err(e);
     }
     Ok(true)
+}
+
+/// Upload the chunks of a spooled NAR that the cache lacks, in parallel. A one-chunk NAR skips
+/// the missing-chunks query: its upload request answers "exists" just as cheaply.
+pub async fn upload_nar(api: &Api, spooled: &SpooledNar, slots: &UploadSlots) -> Result<Uploaded> {
+    let mut unique: Vec<&Chunk> = Vec::new();
+    let mut seen = HashSet::new();
+    for c in &spooled.chunks {
+        if seen.insert(c.hash.as_str()) {
+            unique.push(c);
+        }
+    }
+    let missing: HashSet<String> = if unique.len() == 1 {
+        HashSet::from([unique[0].hash.clone()])
+    } else {
+        let hashes: Vec<String> = unique.iter().map(|c| c.hash.clone()).collect();
+        api.missing_chunks(&hashes).await?.into_iter().collect()
+    };
+
+    let mut uploaded = Uploaded::default();
+    let mut tasks = JoinSet::new();
+    for c in unique {
+        if !missing.contains(&c.hash) {
+            uploaded.deduplicated_bytes += c.file_size;
+            continue;
+        }
+        let (api, chunk, file, slots) = (api.clone(), c.clone(), spooled.file.to_path_buf(), slots.clone());
+        tasks.spawn(async move {
+            let stored = upload_chunk(&api, &chunk, &file, &slots).await?;
+            anyhow::Ok((stored, chunk.file_size))
+        });
+    }
+    while let Some(done) = tasks.join_next().await {
+        let (stored, size) = done??;
+        if stored {
+            uploaded.chunks += 1;
+            uploaded.bytes += size;
+        } else {
+            uploaded.deduplicated_bytes += size; // uploaded meanwhile by another NAR or push
+        }
+    }
+    Ok(uploaded)
 }
 
 /// Paths that failed or (transitively) reference a failed path. `ordered` is dependency-first.
@@ -221,7 +220,7 @@ fn blocked_by_failures<'a>(ordered: &'a [PathInfo], failed: &HashMap<String, Str
     blocked
 }
 
-fn commit_entry(info: &PathInfo, file_hash: &str) -> CommitPath {
+fn commit_entry(info: &PathInfo, chunks: &[String]) -> CommitPath {
     CommitPath {
         store_path: info.path.clone(),
         nar_hash: info.nar_hash.clone(),
@@ -229,7 +228,7 @@ fn commit_entry(info: &PathInfo, file_hash: &str) -> CommitPath {
         references: info.references.clone(),
         deriver: info.deriver.clone(),
         ca: info.ca.clone(),
-        file_hash: file_hash.to_string(),
+        chunks: chunks.to_vec(),
     }
 }
 
@@ -287,16 +286,17 @@ pub async fn push(api: &Api, installables: &[String], opts: &PushOptions) -> Res
         to_push.len()
     );
 
-    // Stage every NAR in parallel; order is irrelevant until commit. Dumping + compressing is
-    // CPU-bound and limited to `compress_jobs`; uploads are mostly waiting on the network, so up
-    // to `jobs` NARs are in flight (spooled to disk or uploading) at once.
+    // Stage every NAR in parallel; order is irrelevant until commit. Dumping + chunking +
+    // compressing is CPU-bound and limited to `compress_jobs`; uploads are mostly waiting on the
+    // network, so up to `jobs` NARs are in flight (spooled to disk or uploading) at once.
     let t = Instant::now();
+    let max_chunks = if to_push.is_empty() { 0 } else { api.max_chunks_per_nar().await? };
     let in_flight = Arc::new(Semaphore::new(opts.jobs.max(1)));
     let cpu = Arc::new(Semaphore::new(opts.compress_jobs.max(1)));
-    let part_slots = Arc::new(Semaphore::new(MAX_PARALLEL_PARTS));
+    let slots = UploadSlots::default();
     let mut tasks = JoinSet::new();
     for info in to_push.iter().cloned() {
-        let (api, in_flight, cpu, part_slots, opts) = (api.clone(), in_flight.clone(), cpu.clone(), part_slots.clone(), opts.clone());
+        let (api, in_flight, cpu, slots, opts) = (api.clone(), in_flight.clone(), cpu.clone(), slots.clone(), opts.clone());
         tasks.spawn(async move {
             let path = info.path.clone();
             let staged = async {
@@ -305,11 +305,13 @@ pub async fn push(api: &Api, installables: &[String], opts: &PushOptions) -> Res
                 let spooled = {
                     let _cpu = cpu.acquire_owned().await?;
                     let (spool_info, level, tmpdir) = (info.clone(), opts.zstd_level, opts.tmpdir.clone());
-                    tokio::task::spawn_blocking(move || spool(&spool_info, level, tmpdir.as_deref())).await??
+                    tokio::task::spawn_blocking(move || chunk::spool(&spool_info, level, max_chunks, tmpdir.as_deref()))
+                        .await??
                 };
                 let spool_time = t.elapsed();
                 let t = Instant::now();
-                let stored = upload(&api, &spooled, &part_slots).await.with_context(|| format!("uploading {}", info.path))?;
+                let uploaded =
+                    upload_nar(&api, &spooled, &slots).await.with_context(|| format!("uploading {}", info.path))?;
                 let upload_time = t.elapsed();
                 let t = Instant::now();
                 if opts.logs {
@@ -323,20 +325,21 @@ pub async fn push(api: &Api, installables: &[String], opts: &PushOptions) -> Res
                 }
                 let log_time = t.elapsed();
                 tracing::info!(
-                    "staged {} ({} -> {}; dump+compress {:.2}s, upload {:.2}s, log {:.2}s)",
+                    "staged {} ({} -> {} in {} chunk(s), {} uploaded; dump+chunk+compress {:.2}s, upload {:.2}s, log {:.2}s)",
                     info.path,
                     human(info.nar_size),
-                    human(spooled.size),
+                    human(spooled.file_size()),
+                    spooled.chunks.len(),
+                    human(uploaded.bytes),
                     spool_time.as_secs_f64(),
                     upload_time.as_secs_f64(),
                     log_time.as_secs_f64()
                 );
                 anyhow::Ok(Staged {
                     path: info.path.clone(),
-                    file_hash: spooled.file_hash.clone(),
-                    size: spooled.size,
+                    chunks: spooled.chunks.iter().map(|c| c.hash.clone()).collect(),
                     nar_size: info.nar_size,
-                    stored,
+                    uploaded,
                     spool: spool_time,
                     upload: upload_time,
                     log: log_time,
@@ -346,16 +349,16 @@ pub async fn push(api: &Api, installables: &[String], opts: &PushOptions) -> Res
             (path, staged)
         });
     }
-    let mut file_hashes = std::collections::HashMap::new();
+    let mut nar_chunks = HashMap::new();
     let mut failed: HashMap<String, String> = HashMap::new();
     while let Some(joined) = tasks.join_next().await {
         match joined? {
             (_, Ok(s)) => {
-                if s.stored {
-                    report.uploaded += 1;
-                    report.uploaded_bytes += s.size;
-                    report.nar_bytes += s.nar_size;
-                }
+                report.nar_bytes += s.nar_size;
+                report.chunks += s.chunks.len();
+                report.uploaded_chunks += s.uploaded.chunks;
+                report.uploaded_bytes += s.uploaded.bytes;
+                report.deduplicated_bytes += s.uploaded.deduplicated_bytes;
                 let tm = &mut report.timings;
                 tm.spool_sum += s.spool;
                 tm.upload_sum += s.upload;
@@ -364,7 +367,7 @@ pub async fn push(api: &Api, installables: &[String], opts: &PushOptions) -> Res
                 if tm.slowest.as_ref().is_none_or(|(d, _)| total > *d) {
                     tm.slowest = Some((total, s.path.clone()));
                 }
-                file_hashes.insert(s.path, s.file_hash);
+                nar_chunks.insert(s.path, s.chunks);
             }
             (path, Err(e)) => {
                 tracing::error!("{path}: {e:#}");
@@ -387,7 +390,7 @@ pub async fn push(api: &Api, installables: &[String], opts: &PushOptions) -> Res
     let blocked = blocked_by_failures(&ordered, &failed);
     let committable: Vec<&PathInfo> = ordered.iter().filter(|p| !blocked.contains(p.path.as_str())).collect();
     for chunk in committable.chunks(COMMIT_CHUNK) {
-        let entries: Vec<CommitPath> = chunk.iter().map(|p| commit_entry(p, &file_hashes[&p.path])).collect();
+        let entries: Vec<CommitPath> = chunk.iter().map(|p| commit_entry(p, &nar_chunks[&p.path])).collect();
         let upstream_refs: Vec<String> = chunk
             .iter()
             .flat_map(|p| p.references.iter())
@@ -423,11 +426,13 @@ pub async fn push(api: &Api, installables: &[String], opts: &PushOptions) -> Res
     }
 
     tracing::info!(
-        "pushed {} paths ({} NAR, {} compressed), committed {}",
-        report.uploaded,
+        "committed {} paths ({} NAR in {} chunks): uploaded {} chunks ({} compressed), {} already stored",
+        report.committed,
         human(report.nar_bytes),
+        report.chunks,
+        report.uploaded_chunks,
         human(report.uploaded_bytes),
-        report.committed
+        human(report.deduplicated_bytes)
     );
     tracing::info!("timings: {}", report.timings);
     Ok(report)
@@ -436,40 +441,6 @@ pub async fn push(api: &Api, installables: &[String], opts: &PushOptions) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Add a small file to the local store; None if Nix isn't usable here (test is skipped).
-    fn small_store_path() -> Option<String> {
-        let dir = tempfile::tempdir().ok()?;
-        let file = dir.path().join("cf-nix-cache-test-fixture");
-        std::fs::write(&file, "cf-nix-cache spool test fixture\n".repeat(100)).ok()?;
-        let out = std::process::Command::new("nix-store").arg("--add").arg(&file).output().ok()?;
-        out.status.success().then(|| String::from_utf8(out.stdout).ok().map(|s| s.trim().to_string()))?
-    }
-
-    #[test]
-    fn spool_compresses_and_verifies_a_real_store_path() {
-        let Some(path) = small_store_path() else {
-            eprintln!("skipping: nix not available");
-            return;
-        };
-        let out = std::process::Command::new("nix")
-            .args(["--extra-experimental-features", "nix-command", "path-info", "--json", "--json-format", "1", &path])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let infos = store::parse_path_info(&String::from_utf8(out.stdout).unwrap()).unwrap();
-        let info = &infos[0];
-        let spooled = spool(info, 3, None).unwrap();
-        assert!(spooled.size > 0);
-        let compressed = std::fs::read(&spooled.file).unwrap();
-        assert_eq!(nix32::encode(&Sha256::digest(&compressed)), spooled.file_hash);
-        let nar = zstd::decode_all(&compressed[..]).unwrap();
-        assert_eq!(nar.len() as u64, info.nar_size);
-
-        let mut wrong = info.clone();
-        wrong.nar_hash = "sha256:0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73".into();
-        assert!(spool(&wrong, 3, None).is_err());
-    }
 
     #[test]
     fn human_sizes() {

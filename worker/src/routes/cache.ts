@@ -2,22 +2,12 @@
 
 import type { App, ScopeGuard } from "../app";
 import type { Deps } from "../env";
+import { parseRange, piecesFor, streamPieces } from "../nar-stream";
 import { extensionFor, parseNarFileName, renderNarInfo } from "../nix/narinfo";
 import { parseStorePath } from "../nix/storepath";
-import { committedNar, getNarInfo, touchPaths } from "../store/db";
+import { getNarInfo, narChunks, touchPaths } from "../store/db";
 
 const DAY = 86400;
-
-function contentRange(range: R2Range, size: number): { start: number; end: number } {
-  // R2 returns all three keys, with the unused ones set to undefined.
-  const r = range as { offset?: number; length?: number; suffix?: number };
-  if (r.suffix !== undefined) {
-    return { start: Math.max(0, size - r.suffix), end: size - 1 };
-  }
-  const start = r.offset ?? 0;
-  const length = r.length ?? size - start;
-  return { start, end: Math.min(size, start + length) - 1 };
-}
 
 export function registerCacheRoutes(app: App, deps: Deps, requireScope: ScopeGuard): void {
   app.get("/nix-cache-info", (c) =>
@@ -43,35 +33,33 @@ export function registerCacheRoutes(app: App, deps: Deps, requireScope: ScopeGua
   app.get("/nar/:file", requireScope("read"), async (c) => {
     const parsed = parseNarFileName(c.req.param("file"));
     if (!parsed) return c.text("not found\n", 404);
-    const nar = await committedNar(c.env.DB, parsed.fileHash);
-    if (!nar || extensionFor(nar.compression) !== parsed.ext) return c.text("not found\n", 404);
+    const chunks = await narChunks(c.env.DB, parsed.narHash);
+    if (chunks.length === 0 || extensionFor(chunks[0].compression) !== parsed.ext) return c.text("not found\n", 404);
 
+    const size = chunks.reduce((n, ch) => n + ch.file_size, 0);
     const headers = new Headers({
       "Content-Type": "application/x-nix-nar",
       "Accept-Ranges": "bytes",
       "Cache-Control": "private, max-age=31536000, immutable",
     });
-
     if (c.req.method === "HEAD") {
-      const head = await c.env.BUCKET.head(nar.r2_key);
-      if (!head) return c.text("not found\n", 404);
-      headers.set("Content-Length", String(head.size));
-      headers.set("ETag", head.httpEtag);
+      headers.set("Content-Length", String(size));
       return new Response(null, { status: 200, headers });
     }
 
-    const hasRange = c.req.header("range") !== undefined;
-    const object = await c.env.BUCKET.get(nar.r2_key, hasRange ? { range: c.req.raw.headers } : undefined);
-    if (!object) return c.text("not found\n", 404);
-    headers.set("ETag", object.httpEtag);
-    if (hasRange && object.range) {
-      const { start, end } = contentRange(object.range, object.size);
-      headers.set("Content-Range", `bytes ${start}-${end}/${object.size}`);
-      headers.set("Content-Length", String(end - start + 1));
-      return new Response(object.body, { status: 206, headers });
+    // Nix resumes interrupted downloads with `Range: bytes=N-`.
+    const range = parseRange(c.req.header("range"), size);
+    if (range === "unsatisfiable") {
+      headers.set("Content-Range", `bytes */${size}`);
+      return new Response(null, { status: 416, headers });
     }
-    headers.set("Content-Length", String(object.size));
-    return new Response(object.body, { status: 200, headers });
+    const wanted = range ?? { start: 0, end: size - 1 };
+    const body = await streamPieces(c.env.BUCKET, piecesFor(chunks, wanted));
+    if (!body) return c.text("not found\n", 404);
+    headers.set("Content-Length", String(wanted.end - wanted.start + 1));
+    if (!range) return new Response(body, { status: 200, headers });
+    headers.set("Content-Range", `bytes ${range.start}-${range.end}/${size}`);
+    return new Response(body, { status: 206, headers });
   });
 
   app.get("/log/:drv", requireScope("read"), async (c) => {
