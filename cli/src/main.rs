@@ -124,9 +124,12 @@ enum Command {
         /// Pin the given roots under this name so GC keeps their closure.
         #[arg(long)]
         pin: Option<String>,
-        /// Parallel uploads.
-        #[arg(long, short, default_value_t = 8)]
+        /// NARs in flight at once (compressed on disk or uploading).
+        #[arg(long, short, default_value_t = 16)]
         jobs: usize,
+        /// NARs dumped and compressed at once (CPU-bound). Defaults to the number of CPUs.
+        #[arg(long)]
+        compress_jobs: Option<usize>,
         /// Skip paths present in these caches (repeatable).
         #[arg(long = "upstream", default_value = upstream::DEFAULT_UPSTREAM)]
         upstreams: Vec<String>,
@@ -276,7 +279,7 @@ async fn main() -> Result<()> {
             let remaining = token.exp.saturating_sub(auth::now());
             eprintln!("token for {} [{}] valid for {}h", token.subject, token.scopes.join(","), remaining / 3600);
         }
-        Command::Push { mut paths, stdin, pin, jobs, upstreams, no_upstream_filter, logs, zstd_level, tmpdir, creds } => {
+        Command::Push { mut paths, stdin, pin, jobs, compress_jobs, upstreams, no_upstream_filter, logs, zstd_level, tmpdir, creds } => {
             if stdin {
                 paths.extend(read_stdin_paths()?);
             }
@@ -289,6 +292,7 @@ async fn main() -> Result<()> {
             let api = authed(&url, &creds, ScopeArg::Push).await?;
             let opts = push::PushOptions {
                 jobs,
+                compress_jobs: compress_jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
                 upstreams: if no_upstream_filter { vec![] } else { upstreams },
                 pin,
                 logs,

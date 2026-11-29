@@ -290,13 +290,20 @@ impl Api {
         Ok(res.json().await?)
     }
 
-    pub async fn complete_upload(&self, file_hash: &str, upload_id: &str, compression: &str, parts: &[UploadedPart]) -> Result<UploadResult> {
+    pub async fn complete_upload(
+        &self,
+        file_hash: &str,
+        upload_id: &str,
+        compression: &str,
+        file_size: u64,
+        parts: &[UploadedPart],
+    ) -> Result<UploadResult> {
         let path = format!("api/v1/uploads/{file_hash}/{}/complete", encode_path_segment(upload_id));
         self.json(
             "completing multipart upload",
             Method::POST,
             &path,
-            Some(json!({ "parts": parts, "compression": compression })),
+            Some(json!({ "parts": parts, "compression": compression, "fileSize": file_size })),
         )
         .await
     }

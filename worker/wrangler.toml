@@ -49,7 +49,3 @@ crons = ["17 3 * * *"]
 
 [observability]
 enabled = true
-
-# Paid Workers plan only: more CPU for re-hashing very large multipart NAR uploads.
-# [limits]
-# cpu_ms = 300000

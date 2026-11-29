@@ -69,7 +69,7 @@ Cloudflare's GitHub app must be allowed to access the repository. The build toke
 
 To use your own domain, set `routes` in `worker/wrangler.toml`. Keep the signing key backup in your password manager. Without it, a lost key means every cached narinfo has to be signed again.
 
-The free Workers plan works for light use. The paid plan raises CPU limits, which helps when verifying very large multipart uploads. If you're on the paid plan, uncomment `[limits] cpu_ms` in `wrangler.toml`.
+The free Workers plan is enough: the Worker never hashes NAR contents itself. R2 verifies single uploads, and Nix clients verify the signed `NarHash` of everything they substitute.
 
 ### 2. NixOS machines
 
@@ -171,11 +171,11 @@ A locked or absent agent is never fatal:
 1. `nix path-info --recursive` lists the closure.
 2. HEAD requests to `cache.nixos.org/<hash>.narinfo` drop everything Hydra already serves (`--upstream` adds more caches; `--no-upstream-filter` disables the check). A failed check counts as "not upstream", so the path gets pushed.
 3. `POST /api/v1/missing` drops paths the cache already has. A hit also counts as "used" for GC, so nightly rebuilds keep their closure alive.
-4. NARs are **staged in parallel in any order**. Each is dumped, checked against the store's `narHash` (so a corrupt store path is never uploaded), zstd-compressed to a temp file and uploaded:
-   - files up to 90 MiB go up in one `PUT`, and R2 verifies the sha256;
-   - larger files use R2 multipart in 32 MiB parts, and the Worker re-hashes the assembled object.
+4. NARs are **staged in parallel in any order**. Each is dumped, checked against the store's `narHash` (so a corrupt store path is never uploaded), zstd-compressed to a temp file and uploaded. Dumping and compressing run on as many NARs at once as there are CPUs (`--compress-jobs`); up to 16 NARs are in flight at once (`--jobs`).
+   - Files up to 90 MiB go up in one `PUT`, and R2 verifies the sha256.
+   - Larger files use R2 multipart, in 32 MiB parts uploaded in parallel. R2 multipart has no checksum, and hashing the assembled object would exceed Workers' CPU limits, so the Worker checks its size; Nix clients still verify every NAR's signed `NarHash` on download.
 
-   Staged NARs aren't visible to clients.
+   Staged NARs aren't visible to clients. If some uploads fail, everything that doesn't depend on them is still committed, and the push exits non-zero. The final log line breaks the push time down by phase.
 5. `POST /api/v1/commit` publishes narinfos in batches, in dependency order. Each commit is all-or-nothing. The Worker:
    - checks that every NAR was staged;
    - checks that every reference is in the same commit, already cached, or declared upstream by the client;

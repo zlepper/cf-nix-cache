@@ -1,9 +1,10 @@
 //! `push`: resolve closure → drop upstream/cached paths → stage NARs in parallel → commit.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
@@ -19,12 +20,15 @@ pub const SINGLE_UPLOAD_LIMIT: u64 = 90 * 1024 * 1024;
 /// Multipart part size. R2 requires equal-sized parts (except the last) of at least 5 MiB.
 pub const PART_SIZE: u64 = 32 * 1024 * 1024;
 const COMMIT_CHUNK: usize = 200;
+/// Multipart parts uploading at once across all NARs; each is held in memory (PART_SIZE).
+const MAX_PARALLEL_PARTS: usize = 8;
 const MISSING_CHUNK: usize = 1000;
 pub const COMPRESSION: &str = "zstd";
 
 #[derive(Debug, Clone)]
 pub struct PushOptions {
     pub jobs: usize,
+    pub compress_jobs: usize,
     pub upstreams: Vec<String>,
     pub pin: Option<String>,
     pub logs: bool,
@@ -39,7 +43,60 @@ pub struct PushReport {
     pub already_cached: usize,
     pub uploaded: usize,
     pub uploaded_bytes: u64,
+    pub nar_bytes: u64,
     pub committed: usize,
+    pub timings: Timings,
+}
+
+/// Where a push spends its time. Phases are wall-clock; the per-NAR sums add up the
+/// time all parallel jobs spent in each step, so `sum / staging` ≈ effective parallelism.
+#[derive(Debug, Default)]
+pub struct Timings {
+    pub closure: Duration,
+    pub upstream: Duration,
+    pub missing: Duration,
+    pub staging: Duration,
+    pub commit: Duration,
+    pub pin: Duration,
+    pub spool_sum: Duration,
+    pub upload_sum: Duration,
+    pub log_sum: Duration,
+    pub slowest: Option<(Duration, String)>,
+}
+
+impl std::fmt::Display for Timings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let s = |d: Duration| format!("{:.1}s", d.as_secs_f64());
+        write!(
+            f,
+            "closure {}, upstream check {}, missing {}, staging {} (per-NAR sums: dump+compress {}, upload {}, logs {}), commit {}, pin {}",
+            s(self.closure),
+            s(self.upstream),
+            s(self.missing),
+            s(self.staging),
+            s(self.spool_sum),
+            s(self.upload_sum),
+            s(self.log_sum),
+            s(self.commit),
+            s(self.pin),
+        )?;
+        if let Some((d, path)) = &self.slowest {
+            write!(f, "; slowest NAR {} ({path})", s(*d))?;
+        }
+        Ok(())
+    }
+}
+
+/// Per-NAR result of the staging phase.
+struct Staged {
+    path: String,
+    file_hash: String,
+    size: u64,
+    nar_size: u64,
+    stored: bool,
+    spool: Duration,
+    upload: Duration,
+    log: Duration,
 }
 
 struct HashingWriter<W: Write> {
@@ -111,7 +168,9 @@ pub fn spool(info: &PathInfo, level: i32, tmpdir: Option<&Path>) -> Result<Spool
 }
 
 /// Upload a spooled NAR (single request or multipart). Returns false if the cache already had it.
-pub async fn upload(api: &Api, spooled: &Spooled) -> Result<bool> {
+/// Multipart parts upload in parallel, bounded by `part_slots` across all NARs (each in-flight
+/// part is held in memory).
+pub async fn upload(api: &Api, spooled: &Spooled, part_slots: &Arc<Semaphore>) -> Result<bool> {
     let path: &Path = spooled.file.as_ref();
     if spooled.size <= SINGLE_UPLOAD_LIMIT {
         let r = api.put_nar_file(&spooled.file_hash, COMPRESSION, path, spooled.size).await?;
@@ -122,16 +181,26 @@ pub async fn upload(api: &Api, spooled: &Spooled) -> Result<bool> {
         return Ok(false); // status "exists"
     };
     let result = async {
-        let mut parts = Vec::new();
+        let mut tasks = JoinSet::new();
         let mut offset = 0u64;
         let mut number = 1u32;
         while offset < spooled.size {
             let len = PART_SIZE.min(spooled.size - offset);
-            parts.push(api.upload_part(&spooled.file_hash, &upload_id, number, path, offset, len).await?);
+            let (api, slots, file_hash, upload_id, path) =
+                (api.clone(), part_slots.clone(), spooled.file_hash.clone(), upload_id.clone(), path.to_path_buf());
+            tasks.spawn(async move {
+                let _slot = slots.acquire_owned().await?;
+                api.upload_part(&file_hash, &upload_id, number, &path, offset, len).await
+            });
             offset += len;
             number += 1;
         }
-        api.complete_upload(&spooled.file_hash, &upload_id, COMPRESSION, &parts).await
+        let mut parts = Vec::with_capacity(tasks.len());
+        while let Some(part) = tasks.join_next().await {
+            parts.push(part??);
+        }
+        parts.sort_by_key(|p| p.part_number);
+        api.complete_upload(&spooled.file_hash, &upload_id, COMPRESSION, spooled.size, &parts).await
     }
     .await;
     if let Err(e) = result {
@@ -139,6 +208,17 @@ pub async fn upload(api: &Api, spooled: &Spooled) -> Result<bool> {
         return Err(e);
     }
     Ok(true)
+}
+
+/// Paths that failed or (transitively) reference a failed path. `ordered` is dependency-first.
+fn blocked_by_failures<'a>(ordered: &'a [PathInfo], failed: &HashMap<String, String>) -> HashSet<&'a str> {
+    let mut blocked = HashSet::new();
+    for p in ordered {
+        if failed.contains_key(&p.path) || p.references.iter().any(|r| r != &p.path && blocked.contains(r.as_str())) {
+            blocked.insert(p.path.as_str());
+        }
+    }
+    blocked
 }
 
 fn commit_entry(info: &PathInfo, file_hash: &str) -> CommitPath {
@@ -170,22 +250,28 @@ pub async fn push(api: &Api, installables: &[String], opts: &PushOptions) -> Res
         return Ok(report);
     }
 
+    let t = Instant::now();
     let closure = store::path_info(installables, true).await?;
+    report.timings.closure = t.elapsed();
     report.closure = closure.len();
     let hashes: Vec<String> = closure.iter().map(|p| store::store_hash(&p.path).map(str::to_string)).collect::<Result<_>>()?;
 
+    let t = Instant::now();
     let upstream: HashSet<String> = if opts.upstreams.is_empty() {
         HashSet::new()
     } else {
         crate::upstream::present_upstream(api.http(), &opts.upstreams, &hashes).await?
     };
+    report.timings.upstream = t.elapsed();
     report.upstream = upstream.len();
 
+    let t = Instant::now();
     let candidates: Vec<String> = hashes.iter().filter(|h| !upstream.contains(*h)).cloned().collect();
     let mut missing = HashSet::new();
     for chunk in candidates.chunks(MISSING_CHUNK) {
         missing.extend(api.missing(chunk).await?);
     }
+    report.timings.missing = t.elapsed();
     report.already_cached = candidates.len() - missing.len();
 
     let to_push: Vec<PathInfo> = closure
@@ -201,57 +287,106 @@ pub async fn push(api: &Api, installables: &[String], opts: &PushOptions) -> Res
         to_push.len()
     );
 
-    // Stage every NAR in parallel; order is irrelevant until commit.
-    let sem = Arc::new(Semaphore::new(opts.jobs.max(1)));
+    // Stage every NAR in parallel; order is irrelevant until commit. Dumping + compressing is
+    // CPU-bound and limited to `compress_jobs`; uploads are mostly waiting on the network, so up
+    // to `jobs` NARs are in flight (spooled to disk or uploading) at once.
+    let t = Instant::now();
+    let in_flight = Arc::new(Semaphore::new(opts.jobs.max(1)));
+    let cpu = Arc::new(Semaphore::new(opts.compress_jobs.max(1)));
+    let part_slots = Arc::new(Semaphore::new(MAX_PARALLEL_PARTS));
     let mut tasks = JoinSet::new();
     for info in to_push.iter().cloned() {
-        let (api, sem, opts) = (api.clone(), sem.clone(), opts.clone());
+        let (api, in_flight, cpu, part_slots, opts) = (api.clone(), in_flight.clone(), cpu.clone(), part_slots.clone(), opts.clone());
         tasks.spawn(async move {
-            let _permit = sem.acquire_owned().await?;
-            let spool_info = info.clone();
-            let level = opts.zstd_level;
-            let tmpdir = opts.tmpdir.clone();
-            let spooled = tokio::task::spawn_blocking(move || spool(&spool_info, level, tmpdir.as_deref())).await??;
-            let stored = upload(&api, &spooled).await.with_context(|| format!("uploading {}", info.path))?;
-            if opts.logs {
-                if let Some(drv) = &info.deriver {
-                    if let Some(log) = store::build_log(drv).await {
-                        if let Err(e) = api.put_log(store::basename(drv), log).await {
-                            tracing::warn!("uploading log for {drv}: {e:#}");
+            let path = info.path.clone();
+            let staged = async {
+                let _slot = in_flight.acquire_owned().await?;
+                let t = Instant::now();
+                let spooled = {
+                    let _cpu = cpu.acquire_owned().await?;
+                    let (spool_info, level, tmpdir) = (info.clone(), opts.zstd_level, opts.tmpdir.clone());
+                    tokio::task::spawn_blocking(move || spool(&spool_info, level, tmpdir.as_deref())).await??
+                };
+                let spool_time = t.elapsed();
+                let t = Instant::now();
+                let stored = upload(&api, &spooled, &part_slots).await.with_context(|| format!("uploading {}", info.path))?;
+                let upload_time = t.elapsed();
+                let t = Instant::now();
+                if opts.logs {
+                    if let Some(drv) = &info.deriver {
+                        if let Some(log) = store::build_log(drv).await {
+                            if let Err(e) = api.put_log(store::basename(drv), log).await {
+                                tracing::warn!("uploading log for {drv}: {e:#}");
+                            }
                         }
                     }
                 }
+                let log_time = t.elapsed();
+                tracing::info!(
+                    "staged {} ({} -> {}; dump+compress {:.2}s, upload {:.2}s, log {:.2}s)",
+                    info.path,
+                    human(info.nar_size),
+                    human(spooled.size),
+                    spool_time.as_secs_f64(),
+                    upload_time.as_secs_f64(),
+                    log_time.as_secs_f64()
+                );
+                anyhow::Ok(Staged {
+                    path: info.path.clone(),
+                    file_hash: spooled.file_hash.clone(),
+                    size: spooled.size,
+                    nar_size: info.nar_size,
+                    stored,
+                    spool: spool_time,
+                    upload: upload_time,
+                    log: log_time,
+                })
             }
-            tracing::info!("staged {} ({})", info.path, human(spooled.size));
-            anyhow::Ok((info.path.clone(), spooled.file_hash.clone(), spooled.size, stored))
+            .await;
+            (path, staged)
         });
     }
     let mut file_hashes = std::collections::HashMap::new();
-    let mut failures = Vec::new();
+    let mut failed: HashMap<String, String> = HashMap::new();
     while let Some(joined) = tasks.join_next().await {
         match joined? {
-            Ok((path, file_hash, size, stored)) => {
-                if stored {
+            (_, Ok(s)) => {
+                if s.stored {
                     report.uploaded += 1;
-                    report.uploaded_bytes += size;
+                    report.uploaded_bytes += s.size;
+                    report.nar_bytes += s.nar_size;
                 }
-                file_hashes.insert(path, file_hash);
+                let tm = &mut report.timings;
+                tm.spool_sum += s.spool;
+                tm.upload_sum += s.upload;
+                tm.log_sum += s.log;
+                let total = s.spool + s.upload + s.log;
+                if tm.slowest.as_ref().is_none_or(|(d, _)| total > *d) {
+                    tm.slowest = Some((total, s.path.clone()));
+                }
+                file_hashes.insert(s.path, s.file_hash);
             }
-            Err(e) => failures.push(format!("{e:#}")),
+            (path, Err(e)) => {
+                tracing::error!("{path}: {e:#}");
+                failed.insert(path, format!("{e:#}"));
+            }
         }
     }
-    if !failures.is_empty() {
-        bail!("{} upload(s) failed; nothing was committed:\n  - {}", failures.len(), failures.join("\n  - "));
-    }
+    report.timings.staging = t.elapsed();
 
     // Commit in dependency order so every chunk only references committed/upstream paths.
+    // Paths whose closure contains a failed upload can't be committed; everything else is, so a
+    // single broken NAR doesn't throw away the rest of the push.
+    let t = Instant::now();
     let upstream_paths: HashSet<&str> = closure
         .iter()
         .filter(|p| store::store_hash(&p.path).map(|h| upstream.contains(h)).unwrap_or(false))
         .map(|p| p.path.as_str())
         .collect();
     let ordered = store::topo_sort(&to_push);
-    for chunk in ordered.chunks(COMMIT_CHUNK) {
+    let blocked = blocked_by_failures(&ordered, &failed);
+    let committable: Vec<&PathInfo> = ordered.iter().filter(|p| !blocked.contains(p.path.as_str())).collect();
+    for chunk in committable.chunks(COMMIT_CHUNK) {
         let entries: Vec<CommitPath> = chunk.iter().map(|p| commit_entry(p, &file_hashes[&p.path])).collect();
         let upstream_refs: Vec<String> = chunk
             .iter()
@@ -264,14 +399,37 @@ pub async fn push(api: &Api, installables: &[String], opts: &PushOptions) -> Res
         let result = api.commit(&entries, &upstream_refs).await?;
         report.committed += result.committed.len();
     }
+    report.timings.commit = t.elapsed();
+
+    if !failed.is_empty() {
+        tracing::info!("timings: {}", report.timings);
+        let mut lines: Vec<String> = failed.into_iter().map(|(p, e)| format!("{p}: {e}")).collect();
+        lines.sort();
+        bail!(
+            "{} upload(s) failed; committed {} paths, skipped {} that depend on the failures:\n  - {}",
+            lines.len(),
+            report.committed,
+            blocked.len() - lines.len(),
+            lines.join("\n  - ")
+        );
+    }
 
     if let Some(name) = &opts.pin {
+        let t = Instant::now();
         let roots = store::resolve(installables).await?;
         api.set_pin(name, &roots).await?;
+        report.timings.pin = t.elapsed();
         tracing::info!("pinned {} root(s) as '{name}'", roots.len());
     }
 
-    tracing::info!("pushed {} paths ({} compressed), committed {}", report.uploaded, human(report.uploaded_bytes), report.committed);
+    tracing::info!(
+        "pushed {} paths ({} NAR, {} compressed), committed {}",
+        report.uploaded,
+        human(report.nar_bytes),
+        human(report.uploaded_bytes),
+        report.committed
+    );
+    tracing::info!("timings: {}", report.timings);
     Ok(report)
 }
 
@@ -317,5 +475,23 @@ mod tests {
     fn human_sizes() {
         assert_eq!(human(512), "512.0 B");
         assert_eq!(human(3 * 1024 * 1024), "3.0 MiB");
+    }
+
+    #[test]
+    fn failures_block_only_their_dependents() {
+        let p = |name: &str, refs: &[&str]| PathInfo {
+            path: format!("/nix/store/{name}"),
+            nar_hash: String::new(),
+            nar_size: 0,
+            references: refs.iter().map(|r| format!("/nix/store/{r}")).collect(),
+            deriver: None,
+            ca: None,
+        };
+        // lib <- app <- top, and an independent tool; lib references itself.
+        let paths = store::topo_sort(&[p("top", &["app"]), p("app", &["lib"]), p("lib", &["lib"]), p("tool", &[])]);
+        let failed = HashMap::from([("/nix/store/lib".to_string(), "boom".to_string())]);
+        let blocked = blocked_by_failures(&paths, &failed);
+        assert_eq!(blocked, HashSet::from(["/nix/store/lib", "/nix/store/app", "/nix/store/top"]));
+        assert!(blocked_by_failures(&paths, &HashMap::new()).is_empty());
     }
 }

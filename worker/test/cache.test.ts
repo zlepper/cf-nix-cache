@@ -198,7 +198,21 @@ describe("push then pull", () => {
 });
 
 describe("multipart upload", () => {
-  it("assembles parts, verifies the hash and commits", async () => {
+  async function stage(h: ReturnType<typeof harness>, push: string, fileHash: string, chunks: Uint8Array[]) {
+    const created = await h.call("POST", "/api/v1/uploads", { token: push, json: { fileHash, compression: "zstd" } });
+    expect(created.status).toBe(201);
+    const { uploadId } = await created.json<{ uploadId: string }>();
+    const base = `/api/v1/uploads/${fileHash}/${encodeURIComponent(uploadId)}`;
+    const parts = [];
+    for (const [i, chunk] of chunks.entries()) {
+      const res = await h.call("PUT", `${base}/parts/${i + 1}`, { token: push, body: chunk });
+      expect(res.status).toBe(200);
+      parts.push(await res.json());
+    }
+    return { base, parts };
+  }
+
+  it("assembles parts and commits; a retried complete succeeds", async () => {
     const h = harness();
     const push = await h.token(["read", "push"]);
     const partSize = 5 * 1024 * 1024; // R2 minimum for all but the last part
@@ -206,45 +220,37 @@ describe("multipart upload", () => {
     for (let i = 0; i < bytes.length; i += 65536) crypto.getRandomValues(bytes.subarray(i, i + 65536));
     const nar = await makeNar(bytes);
 
-    const created = await h.call("POST", "/api/v1/uploads", {
-      token: push,
-      json: { fileHash: nar.fileHash, compression: "zstd" },
-    });
-    expect(created.status).toBe(201);
-    const { uploadId } = await created.json<{ uploadId: string }>();
-
-    const parts = [];
-    for (const [i, chunk] of [bytes.slice(0, partSize), bytes.slice(partSize)].entries()) {
-      const res = await h.call("PUT", `/api/v1/uploads/${nar.fileHash}/${encodeURIComponent(uploadId)}/parts/${i + 1}`, {
-        token: push,
-        body: chunk,
-      });
-      expect(res.status).toBe(200);
-      parts.push(await res.json());
-    }
-    const done = await h.call("POST", `/api/v1/uploads/${nar.fileHash}/${encodeURIComponent(uploadId)}/complete`, {
-      token: push,
-      json: { parts, compression: "zstd" },
-    });
+    const { base, parts } = await stage(h, push, nar.fileHash, [bytes.slice(0, partSize), bytes.slice(partSize)]);
+    const complete = () =>
+      h.call("POST", `${base}/complete`, { token: push, json: { parts, compression: "zstd", fileSize: bytes.length } });
+    const done = await complete();
     expect(done.status).toBe(201);
     expect(await done.json()).toMatchObject({ fileSize: bytes.length });
+    // The client retries when a completion's response is lost; the upload no longer exists then.
+    const again = await complete();
+    expect(again.status).toBe(201);
 
     const path = randomStorePath("big");
     const commit = await h.call("POST", "/api/v1/commit", { token: push, json: { paths: [commitEntry(path, nar)] } });
     expect(commit.status).toBe(200);
   });
 
-  it("rejects an assembled object whose hash does not match", async () => {
+  it("rejects an assembled object whose size does not match", async () => {
     const h = harness();
     const push = await h.token(["read", "push"]);
     const claimed = await makeNar("claimed");
-    const created = await h.call("POST", "/api/v1/uploads", { token: push, json: { fileHash: claimed.fileHash } });
-    const { uploadId } = await created.json<{ uploadId: string }>();
-    const base = `/api/v1/uploads/${claimed.fileHash}/${encodeURIComponent(uploadId)}`;
-    const part = await (await h.call("PUT", `${base}/parts/1`, { token: push, body: new TextEncoder().encode("other") })).json();
-    const done = await h.call("POST", `${base}/complete`, { token: push, json: { parts: [part] } });
+    const { base, parts } = await stage(h, push, claimed.fileHash, [new TextEncoder().encode("other")]);
+    const done = await h.call("POST", `${base}/complete`, { token: push, json: { parts, fileSize: 999 } });
     expect(done.status).toBe(400);
     expect(await env.BUCKET.head(`nar/${claimed.fileHash}`)).toBeNull();
+  });
+
+  it("requires the expected file size", async () => {
+    const h = harness();
+    const push = await h.token(["read", "push"]);
+    const nar = await makeNar("sized");
+    const { base, parts } = await stage(h, push, nar.fileHash, [new TextEncoder().encode("sized")]);
+    expect((await h.call("POST", `${base}/complete`, { token: push, json: { parts } })).status).toBe(400);
   });
 });
 

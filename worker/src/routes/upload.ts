@@ -40,15 +40,6 @@ function isChecksumError(e: unknown): boolean {
   return /sha-?256|checksum|digest/i.test(String((e as Error)?.message ?? e));
 }
 
-/** Hash an object already in R2 (used to verify multipart uploads end-to-end). */
-async function r2Sha256(bucket: R2Bucket, key: string): Promise<string> {
-  const object = await bucket.get(key);
-  if (!object) throw new HttpError(500, "uploaded object vanished");
-  const digest = new crypto.DigestStream("SHA-256");
-  await object.body.pipeTo(digest);
-  return bytesToHex(new Uint8Array(await digest.digest));
-}
-
 export function registerUploadRoutes(app: App, deps: Deps, requireScope: ScopeGuard): void {
   const push = requireScope("push");
 
@@ -126,21 +117,34 @@ export function registerUploadRoutes(app: App, deps: Deps, requireScope: ScopeGu
 
   app.post("/api/v1/uploads/:fileHash/:uploadId/complete", push, async (c) => {
     const fileHash = fileHashParam(c.req.param("fileHash"));
-    const body = await readJson<{ parts?: R2UploadedPart[]; compression?: string }>(c.req.raw);
+    const body = await readJson<{ parts?: R2UploadedPart[]; compression?: string; fileSize?: unknown }>(c.req.raw);
     const compression = compressionParam(body.compression);
     if (!Array.isArray(body.parts) || body.parts.length === 0) throw new HttpError(400, "expected parts[]");
+    const fileSize = Number(body.fileSize);
+    if (!Number.isSafeInteger(fileSize) || fileSize <= 0) throw new HttpError(400, "expected fileSize");
     const key = narR2Key(fileHash);
     const upload = c.env.BUCKET.resumeMultipartUpload(key, c.req.param("uploadId"));
     const parts = body.parts.map((p) => ({ partNumber: Number(p.partNumber), etag: String(p.etag) }));
-    const object = await upload.complete(parts);
-
-    // Multipart uploads carry no end-to-end checksum, so verify the assembled object.
-    if ((await r2Sha256(c.env.BUCKET, key)) !== bytesToHex(parseSha256(fileHash))) {
-      await c.env.BUCKET.delete(key);
-      throw new HttpError(400, "file hash mismatch");
+    let size: number;
+    try {
+      size = (await upload.complete(parts)).size;
+    } catch (e) {
+      // A retry after a completion whose response got lost: the upload is gone, the object exists.
+      const existing = await c.env.BUCKET.head(key);
+      if (!existing) throw e;
+      size = existing.size;
     }
-    await upsertNar(c.env.DB, { file_hash: fileHash, r2_key: key, file_size: object.size, compression }, deps.now());
-    return c.json({ status: "stored", fileHash, fileSize: object.size }, 201);
+
+    // R2 multipart uploads carry no checksum, and re-hashing the assembled object exceeds the
+    // Workers CPU limit for large NARs, so only the size is checked here. Content integrity is
+    // still end-to-end: the CLI verifies narHash before uploading, and every Nix client verifies
+    // the (signed) NarHash of each NAR it substitutes.
+    if (size !== fileSize) {
+      await c.env.BUCKET.delete(key);
+      throw new HttpError(400, `file size mismatch: assembled ${size} bytes, expected ${fileSize}`);
+    }
+    await upsertNar(c.env.DB, { file_hash: fileHash, r2_key: key, file_size: size, compression }, deps.now());
+    return c.json({ status: "stored", fileHash, fileSize: size }, 201);
   });
 
   app.delete("/api/v1/uploads/:fileHash/:uploadId", push, async (c) => {
