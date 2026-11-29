@@ -30,7 +30,10 @@ let
   check = cond: msg: if cond then true else throw "module test failed: ${msg}";
   settings = system.nix.settings;
   login = system.systemd.services.cf-nix-cache-login.serviceConfig.ExecStart;
+  cli = lib.findFirst (p: p.name == "cf-nix-cache-cli") null system.environment.systemPackages;
 in
+assert check (cli != null) "CLI not on PATH";
+assert check (builtins.match ".*--set-default CF_NIX_CACHE_URL '?https://cache.example.com'?\n.*" cli.buildCommand != null) "CLI on PATH must default to the cache URL";
 assert check (lib.elem "https://cache.example.com" settings.extra-substituters) "substituter missing";
 assert check (lib.elem "cache.example.com-1:qGWR/JadhMLLjyWBeEn7ufqn5YasOy6sbnq22x+/rCk=" settings.extra-trusted-public-keys) "public key missing";
 assert check (settings.netrc-file == "/etc/nix/netrc") "netrc-file not set";

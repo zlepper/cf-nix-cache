@@ -21,6 +21,18 @@ let
   queueDir = "${stateDir}/queue";
   retryDir = "${stateDir}/retry";
   exe = lib.getExe cfg.package;
+  # The CLI on PATH, pointed at this cache. A wrapper rather than environment.variables: NixOS
+  # applies those only at login, so a session that predates the module (and every terminal it
+  # opens) would lack them. --url and CF_NIX_CACHE_URL still override it.
+  cli =
+    pkgs.runCommand "cf-nix-cache-cli"
+      {
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+        meta.mainProgram = "cf-nix-cache";
+      }
+      ''
+        makeWrapper ${exe} $out/bin/cf-nix-cache --set-default CF_NIX_CACHE_URL ${lib.escapeShellArg cfg.url}
+      '';
   keygenUnit = lib.optional cfg.generateHostKey "cf-nix-cache-keygen.service";
   base = [
     exe
@@ -179,8 +191,7 @@ in
         netrc-file = lib.mkDefault cfg.netrcFile;
       };
 
-      environment.systemPackages = [ cfg.package ];
-      environment.variables.CF_NIX_CACHE_URL = cfg.url;
+      environment.systemPackages = [ cli ];
 
       systemd.tmpfiles.rules = [ "d ${stateDir} 0700 root root -" ];
 

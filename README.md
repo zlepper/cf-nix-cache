@@ -107,6 +107,7 @@ Until a machine is enrolled, its login fails without failing `nixos-rebuild swit
 What the module sets up:
 
 - adds the substituter and trusted public key, with priority 50, so cache.nixos.org (priority 40) is asked first;
+- puts the `cf-nix-cache` CLI on the PATH, already pointed at this cache, so commands like `cf-nix-cache gc` need no `--url`. `--url` or `CF_NIX_CACHE_URL` still override it;
 - a `cf-nix-cache-login` timer (every 12h, and at boot) that signs a challenge with the host key and writes a 7-day read token into `/etc/nix/netrc`. Only this cache's entry is rewritten; other entries are kept;
 - with `autoPush` on: a post-build-hook that only appends output paths to a spool directory, so it never blocks or fails a build. A systemd path unit then pushes the batch with the host key. Failed batches are retried every 30 minutes.
 
