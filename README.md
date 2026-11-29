@@ -58,7 +58,7 @@ The free Workers plan works for light use. The paid plan raises CPU limits, whic
 
 ```nix
 # flake.nix inputs
-cf-nix-cache.url = "github:OWNER/cf-nix-cache";
+cf-nix-cache.url = "github:zlepper/cf-nix-cache";
 
 # configuration
 imports = [ inputs.cf-nix-cache.nixosModules.default ];

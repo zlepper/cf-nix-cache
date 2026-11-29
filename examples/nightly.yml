@@ -1,6 +1,6 @@
 # Example: nightly builds of your NixOS configurations, pushed to cf-nix-cache.
 # Copy into your config repo as .github/workflows/nightly.yml and adjust the
-# placeholders (OWNER, cache URL, public key, host names).
+# placeholders (cache URL, public key, host names).
 name: nightly
 
 on:
@@ -24,15 +24,15 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # NixOS closures are large; GitHub runners start with limited free disk.
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
 
-      - uses: cachix/install-nix-action@v31
+      - uses: cachix/install-nix-action@v32
 
-      - uses: OWNER/cf-nix-cache/.github/actions/setup-cache@main
+      - uses: zlepper/cf-nix-cache/.github/actions/setup-cache@master
         with:
           url: https://cache.example.com
           public-key: cache.example.com-1:REPLACE-WITH-OUTPUT-OF-cf-nix-cache-info
