@@ -22,8 +22,10 @@ pub const PART_SIZE: u64 = 32 * 1024 * 1024;
 const COMMIT_CHUNK: usize = 200;
 /// Multipart parts uploading at once across all NARs; each is held in memory (PART_SIZE).
 const MAX_PARALLEL_PARTS: usize = 8;
-/// Chunks uploading at once across all NARs; each is held in memory (at most 16 MiB).
+/// Chunks uploading at once across all NARs...
 const MAX_PARALLEL_CHUNKS: usize = 16;
+/// ...and the MiB they may hold in memory together (a grouped chunk can be up to 80 MiB).
+const UPLOAD_MEMORY_MIB: u32 = 256;
 const MISSING_CHUNK: usize = 1000;
 pub const COMPRESSION: &str = "zstd";
 
@@ -115,12 +117,17 @@ pub struct Uploaded {
 #[derive(Clone)]
 pub struct UploadSlots {
     chunks: Arc<Semaphore>,
+    memory_mib: Arc<Semaphore>,
     parts: Arc<Semaphore>,
 }
 
 impl Default for UploadSlots {
     fn default() -> Self {
-        Self { chunks: Arc::new(Semaphore::new(MAX_PARALLEL_CHUNKS)), parts: Arc::new(Semaphore::new(MAX_PARALLEL_PARTS)) }
+        Self {
+            chunks: Arc::new(Semaphore::new(MAX_PARALLEL_CHUNKS)),
+            memory_mib: Arc::new(Semaphore::new(UPLOAD_MEMORY_MIB as usize)),
+            parts: Arc::new(Semaphore::new(MAX_PARALLEL_PARTS)),
+        }
     }
 }
 
@@ -129,6 +136,8 @@ impl Default for UploadSlots {
 pub async fn upload_chunk(api: &Api, chunk: &Chunk, file: &Path, slots: &UploadSlots) -> Result<bool> {
     if chunk.file_size <= SINGLE_UPLOAD_LIMIT {
         let _slot = slots.chunks.acquire().await?;
+        let mib = chunk.file_size.div_ceil(1 << 20).clamp(1, UPLOAD_MEMORY_MIB as u64) as u32;
+        let _memory = slots.memory_mib.acquire_many(mib).await?;
         let r = api.put_chunk(chunk, COMPRESSION, file).await?;
         return Ok(r.status != "exists");
     }
