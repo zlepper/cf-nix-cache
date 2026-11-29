@@ -1,0 +1,7 @@
+node_modules/
+.wrangler/
+target/
+result
+result-*
+.dev.vars
+*.log

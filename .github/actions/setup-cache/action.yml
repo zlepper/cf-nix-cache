@@ -1,0 +1,59 @@
+name: cf-nix-cache setup
+description: >
+  Authenticate to a cf-nix-cache binary cache with GitHub Actions OIDC (no stored secrets)
+  and use it as a substituter. Requires `permissions: id-token: write` and a Nix install
+  where the runner user is trusted (cachix/install-nix-action and the Determinate installer
+  both do this). Push afterwards with `cf-nix-cache push <paths>`.
+
+inputs:
+  url:
+    description: Cache URL, e.g. https://cache.example.com
+    required: true
+  public-key:
+    description: The cache's signing public key (`cf-nix-cache --url <url> info`)
+    required: true
+  scope:
+    description: >
+      "push", "read", or "auto" (read for pull_request events, push otherwise).
+      The cache enforces its own policy: pull requests and non-allowed refs only ever get read.
+    default: auto
+
+runs:
+  using: composite
+  steps:
+    - name: Build cf-nix-cache CLI
+      shell: bash
+      run: |
+        flake="$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)"
+        nix build --out-link "$RUNNER_TEMP/cf-nix-cache" "path:$flake#cf-nix-cache"
+        echo "$RUNNER_TEMP/cf-nix-cache/bin" >> "$GITHUB_PATH"
+
+    - name: Log in with GitHub OIDC and configure Nix
+      shell: bash
+      env:
+        CF_NIX_CACHE_URL: ${{ inputs.url }}
+        PUBLIC_KEY: ${{ inputs.public-key }}
+        SCOPE: ${{ inputs.scope }}
+        EVENT: ${{ github.event_name }}
+      run: |
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+          echo "::error::cf-nix-cache needs 'permissions: id-token: write' on the job or workflow"
+          exit 1
+        fi
+        if [ "$SCOPE" = auto ]; then
+          case "$EVENT" in pull_request*) SCOPE=read ;; *) SCOPE=push ;; esac
+        fi
+        state="$RUNNER_TEMP/cf-nix-cache-state"
+        netrc="$RUNNER_TEMP/cf-nix-cache.netrc"
+        {
+          echo "CF_NIX_CACHE_URL=$CF_NIX_CACHE_URL"
+          echo "CF_NIX_CACHE_STATE_DIR=$state"
+        } >> "$GITHUB_ENV"
+        export CF_NIX_CACHE_STATE_DIR="$state"
+        "$RUNNER_TEMP/cf-nix-cache/bin/cf-nix-cache" login --scope "$SCOPE" --netrc "$netrc" --no-agent --no-host-key
+        mkdir -p "$HOME/.config/nix"
+        cat >> "$HOME/.config/nix/nix.conf" <<EOF
+        extra-substituters = $CF_NIX_CACHE_URL
+        extra-trusted-public-keys = $PUBLIC_KEY
+        netrc-file = $netrc
+        EOF

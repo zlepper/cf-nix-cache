@@ -1,0 +1,189 @@
+# cf-nix-cache
+
+A single-tenant Nix binary cache on Cloudflare Workers, R2 and D1.
+
+- **Pulls** are authenticated. Each machine's SSH host key gets a short-lived token, which nix-daemon reads from netrc.
+- **Pushes** come from your machines (your GitHub SSH keys or enrolled host keys) or from GitHub Actions (OIDC, with no stored secrets).
+- **Anything already on cache.nixos.org is never uploaded.** You only pay for what Hydra doesn't build.
+- **The Worker signs narinfos.** The signing key never leaves Cloudflare, and pushers never hold it.
+- **Daily GC** removes paths that haven't been used recently. Named pins (e.g. `nightly-desktop`) keep whole closures alive.
+
+```
+ NixOS machines                               Cloudflare
+ ┌───────────────────────────┐   HTTPS   ┌──────────────────────────────┐
+ │ nix-daemon ─ netrc token ─┼──────────▶│ Worker (TypeScript, Hono)    │──▶ D1: narinfo, refs, keys,
+ │ timer: cf-nix-cache login │─ SSHSIG ─▶│  /nix-cache-info  *.narinfo  │        pins, audit log
+ │        (host key)         │           │  /nar/*  /log/*              │──▶ R2: nar/<filehash>, log/<drv>
+ │ post-build-hook → push    │           │  /api/v1/* auth, upload, ... │
+ └───────────────────────────┘           │  cron: GC                    │
+ GitHub Actions ─ OIDC JWT ─────────────▶│  secrets: NIX_SIGNING_KEY,   │
+                                         │           TOKEN_SECRET       │
+                                         └──────────────────────────────┘
+```
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| `worker/` | The Cloudflare Worker: Nix cache protocol, auth, upload/commit, admin, GC |
+| `cli/` | `cf-nix-cache` Rust CLI: login, push, pins, admin |
+| `nix/module.nix` | NixOS module: substituter, token refresh, optional auto-push |
+| `.github/actions/setup-cache` | Composite action for GitHub Actions |
+| `examples/nightly.yml` | Example nightly workflow for a NixOS config repo |
+| `scripts/bootstrap.sh` | One-time Cloudflare setup |
+| `scripts/e2e.sh` | End-to-end test against a local Worker |
+
+## Setup
+
+### 1. Cloudflare
+
+```sh
+nix develop
+(cd worker && npx wrangler login)
+scripts/bootstrap.sh <your-github-user> cache.example.com-1 --backup-key ~/cache-signing-key
+```
+
+The script:
+
+- creates the R2 bucket and the D1 database, and applies the migrations;
+- generates the narinfo signing key and the token secret, and stores both with `wrangler secret put` (they are never printed);
+- deploys the Worker;
+- prints the public key and a NixOS snippet.
+
+To use your own domain, set `routes` in `worker/wrangler.toml`. Keep the signing key backup in your password manager. Without it, a lost key means every cached narinfo has to be signed again.
+
+The free Workers plan works for light use. The paid plan raises CPU limits, which helps when verifying very large multipart uploads. If you're on the paid plan, uncomment `[limits] cpu_ms` in `wrangler.toml`.
+
+### 2. NixOS machines
+
+```nix
+# flake.nix inputs
+cf-nix-cache.url = "github:OWNER/cf-nix-cache";
+
+# configuration
+imports = [ inputs.cf-nix-cache.nixosModules.default ];
+services.cf-nix-cache = {
+  enable = true;
+  url = "https://cache.example.com";
+  publicKey = "cache.example.com-1:...";   # cf-nix-cache --url ... info
+  # autoPush.enable = true;                # push everything this machine builds
+  # userTokenRefresh = { enable = true; agentSocket = "%h/.1password/agent.sock"; };
+};
+```
+
+Enroll each machine's host key once, from a machine that has your GitHub SSH key in its agent:
+
+```sh
+cf-nix-cache keys add --role read --name laptop /etc/ssh/ssh_host_ed25519_key.pub   # pull only
+cf-nix-cache keys add --role push --name desktop ssh-ed25519 AAAA...               # pull + auto-push
+```
+
+What the module sets up:
+
+- adds the substituter and trusted public key, with priority 50, so cache.nixos.org (priority 40) is asked first;
+- a `cf-nix-cache-login` timer (every 12h, and at boot) that signs a challenge with the host key and writes a 7-day read token into `/etc/nix/netrc`. Only this cache's entry is rewritten; other entries are kept;
+- with `autoPush` on: a post-build-hook that only appends output paths to a spool directory, so it never blocks or fails a build. A systemd path unit then pushes the batch with the host key. Failed batches are retried every 30 minutes.
+
+### 3. GitHub Actions
+
+Copy `examples/nightly.yml` into your config repo. The job needs `permissions: id-token: write`. The composite action builds the CLI, exchanges the job's OIDC token for a cache token, and configures Nix to use the cache. Then:
+
+```sh
+cf-nix-cache push --pin nightly-desktop --logs ./result
+```
+
+The Worker controls what CI may do (`worker/wrangler.toml`):
+
+| Variable | Default | Effect |
+|---|---|---|
+| `GITHUB_OIDC_OWNERS` | `GITHUB_USER` | Repository owners whose tokens are accepted at all |
+| `GITHUB_OIDC_REPOS` | (all) | Optional `owner/repo` allowlist |
+| `GITHUB_OIDC_PUSH_REFS` | `refs/heads/main` | Refs allowed to push |
+
+Every `pull_request*` event gets **read-only** tokens, including `pull_request_target`, even though it runs with the base branch's ref. A PR can therefore never poison the cache.
+
+## Using the CLI
+
+```sh
+export CF_NIX_CACHE_URL=https://cache.example.com
+cf-nix-cache push ./result                      # closure minus cache.nixos.org minus already-cached
+cf-nix-cache push --pin laptop /run/current-system
+cf-nix-cache pins | unpin NAME
+cf-nix-cache gc --dry-run [--retention-days N]  # admin
+cf-nix-cache stats | audit | keys list          # admin
+cf-nix-cache whoami
+```
+
+### Credentials and the 1Password agent
+
+To get a token, the CLI tries these in order:
+
+1. `CF_NIX_CACHE_TOKEN`;
+2. a cached token with more than 1h left (`--refresh-within`);
+3. GitHub Actions OIDC;
+4. `--key` files;
+5. agent keys;
+6. the host key (if readable);
+7. any still-valid cached token.
+
+A locked or absent agent is never fatal:
+
+- Each agent operation has a timeout (`--agent-timeout`, 60s by default, long enough to approve a 1Password prompt).
+- On failure the CLI moves on to the next source in the list instead of prompting once per key.
+- nix-daemon's token comes from the host key file, so pulling never touches your agent.
+- Push tokens from your personal key last 24h and are cached in `$XDG_STATE_HOME/cf-nix-cache/tokens.json` (mode 0600).
+- `userTokenRefresh` renews the push token in the background while the agent is unlocked.
+
+## How pushing works
+
+1. `nix path-info --recursive` lists the closure.
+2. HEAD requests to `cache.nixos.org/<hash>.narinfo` drop everything Hydra already serves (`--upstream` adds more caches; `--no-upstream-filter` disables the check). A failed check counts as "not upstream", so the path gets pushed.
+3. `POST /api/v1/missing` drops paths the cache already has. A hit also counts as "used" for GC, so nightly rebuilds keep their closure alive.
+4. NARs are **staged in parallel in any order**. Each is dumped, checked against the store's `narHash` (so a corrupt store path is never uploaded), zstd-compressed to a temp file and uploaded:
+   - files up to 90 MiB go up in one `PUT`, and R2 verifies the sha256;
+   - larger files use R2 multipart in 32 MiB parts, and the Worker re-hashes the assembled object.
+
+   Staged NARs aren't visible to clients.
+5. `POST /api/v1/commit` publishes narinfos in batches, in dependency order. Each commit is all-or-nothing. The Worker:
+   - checks that every NAR was staged;
+   - checks that every reference is in the same commit, already cached, or declared upstream by the client;
+   - signs the fingerprint, then writes the narinfos, references and an audit row in a single D1 transaction.
+
+   If a push is interrupted, nothing half-finished becomes visible. Leftover staged NARs are garbage-collected after 24h.
+
+## Garbage collection
+
+The GC runs daily as a cron trigger, or on demand with `cf-nix-cache gc`. It keeps:
+
+- every pinned path;
+- every path pushed or fetched within `GC_RETENTION_DAYS` (default 30);
+- everything those paths reference.
+
+Everything else is deleted: the narinfo first, then the R2 object once no narinfo points at it. Build logs expire after the same retention period. `last_accessed` is updated at most once a day per path, which keeps D1 writes low.
+
+## Security notes
+
+- Tokens are stateless HS256 JWTs (`TOKEN_SECRET`). Removing an enrolled key blocks new logins, but tokens it already received stay valid until they expire (7 days for read, 24h for push). To revoke everything immediately, rotate `TOKEN_SECRET` with `wrangler secret put TOKEN_SECRET`.
+- SSH login signatures are bound to the cache's origin and timestamp (±5 min) under the SSHSIG namespace `cf-nix-cache`. Accepted key types are Ed25519, RSA ≥2048 (`rsa-sha2-256/512` only) and ECDSA P-256.
+- Your GitHub keys (`https://github.com/<user>.keys`, cached for 1h) are admin. If GitHub can't be reached, enrolled keys keep working.
+- Anyone with push access can publish content the cache signs. That is inherent in server-side signing, and it's why PR builds only ever get read-only tokens.
+- `nix-cache-info` and `/api/v1/info` (the public key) are unauthenticated. Everything else requires a token.
+
+## Development
+
+```sh
+nix develop
+(cd worker && npm ci && npm test && npm run typecheck)   # vitest in workerd with real local D1/R2
+(cd cli && cargo test && cargo clippy --all-targets)
+nix flake check                                          # package (with tests) + NixOS module checks
+scripts/e2e.sh                                           # local Worker + CLI + real nix substitution
+scripts/gen-fixtures.sh                                  # regenerate ssh-keygen / nix test fixtures
+```
+
+## Not implemented (yet)
+
+- Verifying `sk-ssh-ed25519@openssh.com` (FIDO/YubiKey) signatures in the Worker.
+- Content-addressed derivation realisations (`/realisations/*.doi`).
+- Chunk-level deduplication (attic-style). NARs are deduplicated only by whole-file hash.
+- `.ls` listings.
+- Re-signing all narinfos when the signing key is rotated.

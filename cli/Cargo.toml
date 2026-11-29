@@ -1,0 +1,30 @@
+[package]
+name = "cf-nix-cache"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Client for cf-nix-cache: a single-tenant Nix binary cache on Cloudflare Workers + R2"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.13", features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ssh-agent-client-rs = "1.1"
+ssh-key = { version = "0.6", features = ["ed25519", "rsa", "p256", "std"] }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "process", "io-util", "time", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+zstd = "0.14"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[dev-dependencies]
+ssh-key = { version = "0.6", features = ["getrandom"] }

@@ -1,0 +1,53 @@
+{
+  "origin": "https://cache.test",
+  "timestamp": 1764400000,
+  "sshsig": {
+    "ed25519": {
+      "publicKey": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHPJhJPr1cY3Ly7yExWZJ9sqn8fTRxIscfGosLzCKWRR ed25519",
+      "message": "cf-nix-cache-auth-v1\norigin=https://cache.test\nscope=read,push\ntimestamp=1764400000\nnonce=00112233445566778899aabbccddeeff\nhost=fixture",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgc8mEk+vVxjcvLvITFZkn2yqfx9\nNHEixx8aiwvMIpZFEAAAAMY2Ytbml4LWNhY2hlAAAAAAAAAAZzaGE1MTIAAABTAAAAC3Nz\naC1lZDI1NTE5AAAAQIhR1lgvB04wK0XRLrT9vs82RG1iPWPkJmcPVt51+33e1UNU+mQzjE\nZgvIt7FY5aV4QefJHG23ueGY2WEn9znA8=\n-----END SSH SIGNATURE-----",
+      "otherNamespaceSignature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgc8mEk+vVxjcvLvITFZkn2yqfx9\nNHEixx8aiwvMIpZFEAAAAPb3RoZXItbmFtZXNwYWNlAAAAAAAAAAZzaGEyNTYAAABTAAAA\nC3NzaC1lZDI1NTE5AAAAQPGNVafYYDwDaYv9gJbXVU/zXwAZDLUEuH2jahTvLpuPOO/r/g\nEFHc0mYPFkOSvnMQzwZbTApf37SATozheLRwY=\n-----END SSH SIGNATURE-----",
+      "fingerprint": "SHA256:QPHREl1De4YgECnZlO+EiPKdPLG8ClYgptEsbqfRgrA"
+    },
+    "rsa": {
+      "publicKey": "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCxTAZoBzZWfTEsDZ+YWet3RY3Fr/XhxOr4FyDrmV2JjmljPvPlQVSAecoaVtuBooJLYrY71s58DhX97VRo4uSVWHpHBGTw5BW3cQ0TV5UJ8wLUsb8252WxgBtbbp1NsHkeURplyV4GoNV8itw5xGm+rHuy9P/uChBxwleLZjLWe2TgHv+ORrzrlaOQzqs8gjyPEyYEelwv6oj/ziSrT13JrY187NY6aRTYhfvijcWIdHLsFk9PZXSE3XXRHCil66Ra/aTxVf5Z+LD2EQPhYvkqAURio8jPF0dkoH2K4NPdK38UCu0cYUGZftFR5dtqGzZAjOmZZ0auHy2XTfcSPnRZ50OjUAxXPranXrIMPSEn1zaHRGRxzdjPMhIp8ba97/uSShRk5ByXTU1w4vHOT9hzhwsX/PeuyIIBD9DYtDR1DtBT37HChS+GhTEpRgjCwG0ny5KUsHaT6uxR5e3QZb4qSH4FEvtd6x7XkA9iQ/WsBFaQ9tqmGXjupWsqR5HUKSM= rsa",
+      "message": "cf-nix-cache-auth-v1\norigin=https://cache.test\nscope=read,push\ntimestamp=1764400000\nnonce=00112233445566778899aabbccddeeff\nhost=fixture",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBALFMBmgHNlZ9MSwNn5hZ63\ndFjcWv9eHE6vgXIOuZXYmOaWM+8+VBVIB5yhpW24GigktitjvWznwOFf3tVGji5JVYekcE\nZPDkFbdxDRNXlQnzAtSxvzbnZbGAG1tunU2weR5RGmXJXgag1XyK3DnEab6se7L0/+4KEH\nHCV4tmMtZ7ZOAe/45GvOuVo5DOqzyCPI8TJgR6XC/qiP/OJKtPXcmtjXzs1jppFNiF++KN\nxYh0cuwWT09ldITdddEcKKXrpFr9pPFV/ln4sPYRA+Fi+SoBRGKjyM8XR2SgfYrg090rfx\nQK7RxhQZl+0VHl22obNkCM6ZlnRq4fLZdN9xI+dFnnQ6NQDFc+tqdesgw9ISfXNodEZHHN\n2M8yEinxtr3v+5JKFGTkHJdNTXDi8c5P2HOHCxf8967IggEP0Ni0NHUO0FPfscKFL4aFMS\nlGCMLAbSfLkpSwdpPq7FHl7dBlvipIfgUS+13rHteQD2JD9awEVpD22qYZeO6laypHkdQp\nIwAAAAxjZi1uaXgtY2FjaGUAAAAAAAAABnNoYTUxMgAAAZQAAAAMcnNhLXNoYTItNTEyAA\nABgIx3xrfEktlVn2WH2ddgJs25dp42tV1to5q2wgW2VnrY4UwhKQ4X7PozNF3qJZPC9+Hh\nPlu4RjqtK1eDLLJrm+BCyjI2upxb1FBgRRLQopExoI48xymhMktzgFBxlbes8gG3BkKGfg\n4vo6dSyTtbyXh2raOfv7E8QY4gjCM3apTUwxvOrJqDVZFLTX+9AFOu7yF9w/5sJXobcfLA\nka3JUzfO1POvgdCRcih8UVsUia6joktVaSI/dZlkwJlH6h5Ey808LOeozMIR4dnrOtR1dH\nwtLSUboldq1yNeqwLCIH3G5DgM4boJigvLwLq8wmpjI6+aCyxTPTiId+9QFj0QJOj1lteh\np6UzFkbKjJZWopwM4ZGAuGV38wA8mLscIPBr3IH4ZPYly8GoZxC6bRzRoY4SHzuxq6p18n\nxtVvRfOPr7gXjryaY/L0q7ZEByTwjuP19zZzQ/ba6/TtBLIXcevE78hE44Qp0U+lU/a9QW\nLMdsUBM94XUAz6s9AV3Dr4kK3w==\n-----END SSH SIGNATURE-----",
+      "otherNamespaceSignature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAZcAAAAHc3NoLXJzYQAAAAMBAAEAAAGBALFMBmgHNlZ9MSwNn5hZ63\ndFjcWv9eHE6vgXIOuZXYmOaWM+8+VBVIB5yhpW24GigktitjvWznwOFf3tVGji5JVYekcE\nZPDkFbdxDRNXlQnzAtSxvzbnZbGAG1tunU2weR5RGmXJXgag1XyK3DnEab6se7L0/+4KEH\nHCV4tmMtZ7ZOAe/45GvOuVo5DOqzyCPI8TJgR6XC/qiP/OJKtPXcmtjXzs1jppFNiF++KN\nxYh0cuwWT09ldITdddEcKKXrpFr9pPFV/ln4sPYRA+Fi+SoBRGKjyM8XR2SgfYrg090rfx\nQK7RxhQZl+0VHl22obNkCM6ZlnRq4fLZdN9xI+dFnnQ6NQDFc+tqdesgw9ISfXNodEZHHN\n2M8yEinxtr3v+5JKFGTkHJdNTXDi8c5P2HOHCxf8967IggEP0Ni0NHUO0FPfscKFL4aFMS\nlGCMLAbSfLkpSwdpPq7FHl7dBlvipIfgUS+13rHteQD2JD9awEVpD22qYZeO6laypHkdQp\nIwAAAA9vdGhlci1uYW1lc3BhY2UAAAAAAAAABnNoYTI1NgAAAZQAAAAMcnNhLXNoYTItMj\nU2AAABgKnw9Xk6V95KexzZeoK417VQuKFyy/Bim4T169Z1qRDG88fYrzkwEZhVptM2TZke\nofN1lknaPz9p6i06/L3iFVe82nX8BA+YOgdeXJSX0aKILu+iaVHyMOVZ8j+Y6PDYCcSVPH\nKefcyS/jb9EYcgAy7ZvGdUlW0bkhG9HIP6CI4yzDfTL6TduzwK9SX1VigagCXrBsZS+Sc9\nIxEMegP9M/SryTdBPeXxomxf/hoN2LQO1BbYJFdvz8IhtK9T3Q1bydY/txr55gWA2Utv8w\nqYbAZ0msE6EUw57GamGJSttlj3MdYcQAYrL8RjkfbhtSdmhynUaIbWqOqoHUjx+ljZYpT3\nhX0/JJ0GB6vtr+RWCLMu2uevwtkI0U2NzDbnC0uWp2RioOxqAd5E8zp9IdOhufaGMTu/LU\nMqpyS0mdjrzELfvkDnIEaAJzzjdgydKE/poX4DKbNTErzVS2fjY0oakbAGa+w72iSI6dSt\nXPCdX1Ux0RN+ID4IcLpPIHpwHWQRnA==\n-----END SSH SIGNATURE-----",
+      "fingerprint": "SHA256:E3+CZy3Lg7lZBV19z/cJMPdfwFZQdnCZe21tzrC4adk"
+    },
+    "ecdsa": {
+      "publicKey": "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBPvCCv4HPd5ZpPXOh1C39wK9kr6zmWqVcALYuZPRmtPeH+nWWC84vd7kEpygLRSvmyMm6TIKR6dlpunJOJVwT7k= ecdsa",
+      "message": "cf-nix-cache-auth-v1\norigin=https://cache.test\nscope=read,push\ntimestamp=1764400000\nnonce=00112233445566778899aabbccddeeff\nhost=fixture",
+      "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAE\nEE+8IK/gc93lmk9c6HULf3Ar2SvrOZapVwAti5k9Ga094f6dZYLzi93uQSnKAtFK+bIybp\nMgpHp2Wm6ck4lXBPuQAAAAxjZi1uaXgtY2FjaGUAAAAAAAAABnNoYTUxMgAAAGUAAAATZW\nNkc2Etc2hhMi1uaXN0cDI1NgAAAEoAAAAhAO9u0E05dkCw1MuDUHMmcURBBp5gukPFP5cf\nPLUpJl8/AAAAIQC5nFkOOV6yHgv8zhhg/I++qfq0TjwhiETHb1nTUzk/XA==\n-----END SSH SIGNATURE-----",
+      "otherNamespaceSignature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAAGgAAAATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAAhuaXN0cDI1NgAAAE\nEE+8IK/gc93lmk9c6HULf3Ar2SvrOZapVwAti5k9Ga094f6dZYLzi93uQSnKAtFK+bIybp\nMgpHp2Wm6ck4lXBPuQAAAA9vdGhlci1uYW1lc3BhY2UAAAAAAAAABnNoYTI1NgAAAGQAAA\nATZWNkc2Etc2hhMi1uaXN0cDI1NgAAAEkAAAAgR93parUPxXNiqcYhjZLDhz3uSC/WO12F\ndJmPiXST8cYAAAAhAJ1MurfJvRQ74JtZ3m05QMk4AyskPpkgFLMB+9o8m2lR\n-----END SSH SIGNATURE-----",
+      "fingerprint": "SHA256:GGnbF5pzNSGTiKsh7832jLLw7Wca/7raQeuJbd8WTZM"
+    }
+  },
+  "nixKey": {
+    "secret": "test-cache-1:mMijpEiQBQAQh6AprFV6XtLJChhgiqSVAvyGrNAj2CWoZZH8lp2EwsuPJYF4Sfu5+qflhqw7LqxuerbbH7+sKQ==",
+    "public": "test-cache-1:qGWR/JadhMLLjyWBeEn7ufqn5YasOy6sbnq22x+/rCk="
+  },
+  "nix32": [
+    {
+      "hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "nix32": "0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73",
+      "sri": "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+    },
+    {
+      "hex": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+      "nix32": "1fs8xspqaxw0p5r4wz0lz3pqd9sdvhirmcriqbxcmg8vr89835ya",
+      "sri": "sha256-ypeBEsobvcr6wjGzmiPcTaeG7/gUfE5yuYB3ha/uSLs="
+    },
+    {
+      "hex": "0c51c13debbb1c71b444708e1a0d3e4f97b2c673785f561aaabee41a46a8964e",
+      "nix32": "0klnm131mr5ym8d5cpvqfg3b55sg7q6im3kh8js7275vxcyw2l8c",
+      "sri": "sha256-DFHBPeu7HHG0RHCOGg0+T5eyxnN4X1Yaqr7kGkaolk4="
+    },
+    {
+      "hex": "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592",
+      "nix32": "14p5r4vvzl025mvdng3dwi8md3ag5q4b1g4sr9lr906p0yrzpa6p",
+      "sri": "sha256-16j7swfXgJRpypq8sAguT41WUeRtPNt2LQLQvzfJ5ZI="
+    }
+  ]
+}

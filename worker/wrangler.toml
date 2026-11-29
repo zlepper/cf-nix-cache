@@ -1,0 +1,50 @@
+name = "cf-nix-cache"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Uncomment and set to serve from your own domain instead of *.workers.dev.
+# routes = [{ pattern = "cache.example.com", custom_domain = true }]
+
+[vars]
+# GitHub user whose public SSH keys (https://github.com/<user>.keys) get admin+push+read.
+GITHUB_USER = "CHANGE-ME"
+# Comma-separated GitHub owners whose Actions OIDC tokens are accepted. Defaults to GITHUB_USER.
+GITHUB_OIDC_OWNERS = ""
+# Optional comma-separated allowlist of "owner/repo". Empty = every repo of the allowed owners.
+GITHUB_OIDC_REPOS = ""
+# Comma-separated refs whose workflows may push. Other refs, and all pull_request* events, get read-only.
+GITHUB_OIDC_PUSH_REFS = "refs/heads/main"
+# Paths not fetched/pushed within this many days, and not reachable from a pin, are garbage collected.
+GC_RETENTION_DAYS = "30"
+# Token lifetimes in seconds. CI tokens default to 6h, the maximum GitHub Actions job length,
+# so substitution keeps working through long builds.
+READ_TOKEN_TTL = "604800"
+PUSH_TOKEN_TTL = "86400"
+CI_TOKEN_TTL = "21600"
+# Substituter priority. cache.nixos.org is 40; higher number = asked later.
+CACHE_PRIORITY = "50"
+
+# Secrets (set with `wrangler secret put`, see scripts/bootstrap.sh):
+#   TOKEN_SECRET     - random >= 32 bytes, base64; signs the cache's own access tokens
+#   NIX_SIGNING_KEY  - output of `nix key generate-secret --key-name <name>`
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "cf-nix-cache"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cf-nix-cache"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[triggers]
+crons = ["17 3 * * *"]
+
+[observability]
+enabled = true
+
+# Paid Workers plan only: more CPU for re-hashing very large multipart NAR uploads.
+# [limits]
+# cpu_ms = 300000

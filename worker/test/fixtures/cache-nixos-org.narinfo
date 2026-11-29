@@ -1,0 +1,10 @@
+StorePath: /nix/store/dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3
+URL: nar/0w75j54iz5v5l2q0c1q2lmyc0rhyg8vmsxvlv592yaahqin14vw0.nar.zst
+Compression: zstd
+FileHash: sha256:1nfqnkn910m1qa7q7mhwh9wdjviz76jvi92jl9hz4d3g8ddva4z8
+FileSize: 64925
+NarHash: sha256:0w75j54iz5v5l2q0c1q2lmyc0rhyg8vmsxvlv592yaahqin14vw0
+NarSize: 279592
+References: 754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57 dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3
+Deriver: cndmmlpr0267zpnciq9m084bw62ynpsx-hello-2.12.3.drv
+Sig: cache.nixos.org-1:zFJG6BxJ0qLcHwljr3JvHSHTDzCgV2uutlfmdmm4Sz7NZSv2XIMaRNAubHLrbGEnNjYdrCAYXRqjkqanuuB7CA==
