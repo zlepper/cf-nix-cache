@@ -29,7 +29,7 @@ A single-tenant Nix binary cache on Cloudflare Workers, R2 and D1.
 | `cli/` | `cf-nix-cache` Rust CLI: login, push, pins, admin |
 | `nix/module.nix` | NixOS module: substituter, token refresh, optional auto-push |
 | `.github/actions/setup-cache` | Composite action for GitHub Actions |
-| `examples/nightly.yml` | Example nightly workflow for a NixOS config repo |
+| `examples/` | Build + nightly flake.lock update workflows for a NixOS config repo |
 | `scripts/bootstrap.sh` | One-time Cloudflare setup |
 | `scripts/e2e.sh` | End-to-end test against a local Worker |
 
@@ -88,12 +88,20 @@ services.cf-nix-cache = {
 };
 ```
 
-Enroll each machine's host key once, from a machine that has your GitHub SSH key in its agent:
+Each machine authenticates with its own SSH key:
+
+- With sshd enabled, that is the host key `/etc/ssh/ssh_host_ed25519_key`.
+- Otherwise the module generates `/var/lib/cf-nix-cache/ssh_host_ed25519_key` on the first switch. `generateHostKey = false` turns that off, and `hostKey` points at a different key.
+
+After the first switch, enroll the key once, from a machine that has your GitHub SSH key in its agent, then fetch a token:
 
 ```sh
-cf-nix-cache keys add --role read --name laptop /etc/ssh/ssh_host_ed25519_key.pub   # pull only
-cf-nix-cache keys add --role push --name desktop ssh-ed25519 AAAA...               # pull + auto-push
+cf-nix-cache keys add --role read --name laptop "$(sudo cat /var/lib/cf-nix-cache/ssh_host_ed25519_key.pub)"  # pull only
+cf-nix-cache keys add --role push --name desktop ssh-ed25519 AAAA...                                          # pull + auto-push
+sudo systemctl start cf-nix-cache-login   # otherwise the next timer run picks it up
 ```
+
+Until a machine is enrolled, its login fails without failing `nixos-rebuild switch`. Nix treats the cache's 401 responses as cache misses, so builds carry on without the cache.
 
 What the module sets up:
 
@@ -103,19 +111,26 @@ What the module sets up:
 
 ### 3. GitHub Actions
 
-Copy `examples/nightly.yml` into your config repo. The job needs `permissions: id-token: write`. The composite action builds the CLI, exchanges the job's OIDC token for a cache token, and configures Nix to use the cache. Then:
+The composite action `.github/actions/setup-cache` builds the CLI, exchanges the job's OIDC token for a cache token, and configures Nix to use the cache. The job needs `permissions: id-token: write`. Then:
 
 ```sh
-cf-nix-cache push --pin nightly-desktop --logs ./result
+cf-nix-cache push --pin ci-desktop --logs ./result
 ```
+
+`examples/` has two workflows for a NixOS config repo:
+
+- **`build.yml`** runs on changes to nix files or `flake.lock`. It builds every `nixosConfiguration` in **one** `nix build --keep-going`, so derivations shared between hosts are built once, and anything already cached is substituted. A post-build-hook records every derivation that finishes building. The push step runs even if a host fails or the job times out, so finished builds are never lost. Each host that built is pinned as `ci-<host>`; a failed host keeps its previous pin.
+- **`update-flake-lock.yml`** runs nightly. It commits `nix flake update` and starts `build.yml`, because pushes made with `GITHUB_TOKEN` don't trigger workflows.
 
 The Worker controls what CI may do (`worker/wrangler.toml`):
 
-| Variable | Default | Effect |
+| Variable | Code default | Effect |
 |---|---|---|
 | `GITHUB_OIDC_OWNERS` | `GITHUB_USER` | Repository owners whose tokens are accepted at all |
 | `GITHUB_OIDC_REPOS` | (all) | Optional `owner/repo` allowlist |
 | `GITHUB_OIDC_PUSH_REFS` | `refs/heads/main` | Refs allowed to push |
+
+The checked-in `wrangler.toml` sets them for this deployment: only `zlepper/nixos-config`, pushing from `refs/heads/master`.
 
 Every `pull_request*` event gets **read-only** tokens, including `pull_request_target`, even though it runs with the base branch's ref. A PR can therefore never poison the cache.
 

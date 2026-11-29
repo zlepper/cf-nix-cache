@@ -17,9 +17,9 @@ GITHUB_USER = "zlepper"
 # Comma-separated GitHub owners whose Actions OIDC tokens are accepted. Defaults to GITHUB_USER.
 GITHUB_OIDC_OWNERS = ""
 # Optional comma-separated allowlist of "owner/repo". Empty = every repo of the allowed owners.
-GITHUB_OIDC_REPOS = ""
+GITHUB_OIDC_REPOS = "zlepper/nixos-config"
 # Comma-separated refs whose workflows may push. Other refs, and all pull_request* events, get read-only.
-GITHUB_OIDC_PUSH_REFS = "refs/heads/main"
+GITHUB_OIDC_PUSH_REFS = "refs/heads/master"
 # Paths not fetched/pushed within this many days, and not reachable from a pin, are garbage collected.
 GC_RETENTION_DAYS = "30"
 # Token lifetimes in seconds. CI tokens default to 6h, the maximum GitHub Actions job length,

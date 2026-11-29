@@ -21,6 +21,7 @@ let
   queueDir = "${stateDir}/queue";
   retryDir = "${stateDir}/retry";
   exe = lib.getExe cfg.package;
+  keygenUnit = lib.optional cfg.generateHostKey "cf-nix-cache-keygen.service";
   base = [
     exe
     "--url"
@@ -93,10 +94,27 @@ in
 
     hostKey = mkOption {
       type = types.path;
-      default = "/etc/ssh/ssh_host_ed25519_key";
+      default =
+        if config.services.openssh.enable then
+          "/etc/ssh/ssh_host_ed25519_key"
+        else
+          "${stateDir}/ssh_host_ed25519_key";
+      defaultText = lib.literalExpression ''
+        if config.services.openssh.enable then "/etc/ssh/ssh_host_ed25519_key"
+        else "${stateDir}/ssh_host_ed25519_key"
+      '';
       description = ''
         SSH private key this machine authenticates with. Enroll its public half once with
-        `cf-nix-cache keys add --role read|push --name <host> /etc/ssh/ssh_host_ed25519_key.pub`.
+        `cf-nix-cache keys add --role read|push --name <host> "$(cat <hostKey>.pub)"`.
+      '';
+    };
+
+    generateHostKey = mkOption {
+      type = types.bool;
+      default = true;
+      description = ''
+        Generate an ed25519 key at `hostKey` if none exists, so machines without sshd
+        (and therefore without SSH host keys) can authenticate too.
       '';
     };
 
@@ -166,13 +184,27 @@ in
 
       systemd.tmpfiles.rules = [ "d ${stateDir} 0700 root root -" ];
 
+      systemd.services.cf-nix-cache-keygen = mkIf cfg.generateHostKey {
+        description = "Generate the cf-nix-cache host key";
+        unitConfig.ConditionPathExists = "!${cfg.hostKey}";
+        path = [ pkgs.openssh ];
+        serviceConfig.Type = "oneshot";
+        script = ''
+          dir=${lib.escapeShellArg (dirOf cfg.hostKey)}
+          [ -d "$dir" ] || install -d -m 0700 "$dir"
+          ssh-keygen -q -t ed25519 -N "" -C "cf-nix-cache@${config.networking.hostName}" \
+            -f ${lib.escapeShellArg cfg.hostKey}
+        '';
+      };
+
+      # Started by its timer (immediately on boot/activation, then every refreshInterval)
+      # rather than by multi-user.target: a machine whose key is not enrolled yet, or that is
+      # offline, must not make `nixos-rebuild switch` report a failed unit.
       # A failed refresh leaves the previous (still valid) token in place.
       systemd.services.cf-nix-cache-login = {
         description = "Refresh cf-nix-cache read token for nix-daemon";
-        wantedBy = [ "multi-user.target" ];
-        wants = [ "network-online.target" ];
-        after = [ "network-online.target" ];
-        restartIfChanged = true;
+        wants = [ "network-online.target" ] ++ keygenUnit;
+        after = [ "network-online.target" ] ++ keygenUnit;
         serviceConfig = {
           Type = "oneshot";
           ExecStart = escapeShellArgs (
@@ -223,8 +255,8 @@ in
 
       systemd.services.cf-nix-cache-push = {
         description = "Push locally built paths to cf-nix-cache";
-        wants = [ "network-online.target" ];
-        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ] ++ keygenUnit;
+        after = [ "network-online.target" ] ++ keygenUnit;
         environment.CF_NIX_CACHE_STATE_DIR = stateDir;
         serviceConfig = {
           Type = "oneshot";

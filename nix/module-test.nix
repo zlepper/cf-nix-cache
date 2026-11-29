@@ -36,7 +36,10 @@ assert check (lib.elem "cache.example.com-1:qGWR/JadhMLLjyWBeEn7ufqn5YasOy6sbnq2
 assert check (settings.netrc-file == "/etc/nix/netrc") "netrc-file not set";
 assert check (lib.hasInfix "--netrc /etc/nix/netrc" login) "login does not write netrc";
 assert check (lib.hasInfix "--no-agent" login) "daemon login must not use an agent";
-assert check (lib.hasInfix "/etc/ssh/ssh_host_ed25519_key" login) "login does not use the host key";
+assert check (lib.hasInfix "--key /var/lib/cf-nix-cache/ssh_host_ed25519_key" login) "without sshd, login must use the generated key";
+assert check (system.systemd.services.cf-nix-cache-keygen.unitConfig.ConditionPathExists == "!/var/lib/cf-nix-cache/ssh_host_ed25519_key") "keygen unit";
+assert check (lib.elem "cf-nix-cache-keygen.service" system.systemd.services.cf-nix-cache-login.after) "login must run after keygen";
+assert check (!lib.elem "multi-user.target" system.systemd.services.cf-nix-cache-login.wantedBy) "login must be started by its timer only";
 assert check (settings ? post-build-hook) "post-build-hook missing";
 assert check (system.systemd.paths.cf-nix-cache-push.pathConfig.DirectoryNotEmpty == "/var/lib/cf-nix-cache/queue") "push path unit";
 assert check (system.systemd.timers.cf-nix-cache-login.timerConfig.Persistent) "login timer not persistent";

@@ -15,6 +15,10 @@ export default defineConfig(async () => {
             GITHUB_USER: "testuser",
             TOKEN_SECRET: "test-only-token-secret-0123456789abcdef",
             NIX_SIGNING_KEY: fixtures.nixKey.secret,
+            // Tests define their own OIDC policy instead of inheriting the deployment's wrangler.toml.
+            GITHUB_OIDC_OWNERS: "",
+            GITHUB_OIDC_REPOS: "",
+            GITHUB_OIDC_PUSH_REFS: "refs/heads/main",
           },
         },
       }),
