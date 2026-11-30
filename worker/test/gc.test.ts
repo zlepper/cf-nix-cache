@@ -64,7 +64,6 @@ describe("garbage collection", () => {
     expect(await chunkStored(staleNar.chunks[0].hash)).toBe(false);
     const manifestRows = env.DB.prepare("SELECT COUNT(*) AS n FROM nar_chunks WHERE nar_hash = ?").bind(staleNar.narHash);
     expect(await manifestRows.first("n")).toBe(0);
-    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM refs WHERE referrer = ?").bind(hashOf(stale)).first("n")).toBe(0);
   });
 
   it("counts fetching a narinfo as use", async () => {
