@@ -84,7 +84,7 @@ services.cf-nix-cache = {
   enable = true;
   url = "https://cache.example.com";
   publicKey = "cache.example.com-1:...";   # cf-nix-cache --url ... info
-  # autoPush.enable = true;                # push everything this machine builds
+  # autoPush.enable = true;                # push this machine's NixOS system closure
   # userTokenRefresh = { enable = true; agentSocket = "%h/.1password/agent.sock"; };
 };
 ```
@@ -109,7 +109,11 @@ What the module sets up:
 - adds the substituter and trusted public key, with priority 50, so cache.nixos.org (priority 40) is asked first;
 - puts the `cf-nix-cache` CLI on the PATH, already pointed at this cache, so commands like `cf-nix-cache gc` need no `--url`. `--url` or `CF_NIX_CACHE_URL` still override it;
 - a `cf-nix-cache-login` timer (every 12h, and at boot) that signs a challenge with the host key and writes a 7-day read token into `/etc/nix/netrc`. Only this cache's entry is rewritten; other entries are kept;
-- with `autoPush` on: a post-build-hook that only appends output paths to a spool directory, so it never blocks or fails a build. A systemd path unit then pushes the batch with the host key. Failed batches are retried every 30 minutes.
+- with `autoPush` on: a background push, signed with the host key (enrolled with `--role push`) rather than your agent, so it also runs at boot while 1Password is locked. What gets pushed depends on `autoPush.scope`:
+  - `"system"` (default): an activation script queues the system being activated, on `switch`/`test` and at every boot. Its closure is pushed, minus what is upstream or already cached, so dev shells and other ad-hoc builds (`nix develop` and the like) stay local. Re-queueing an already cached system costs one request, and that request also counts as a use for GC.
+  - `"all-builds"`: a post-build-hook queues every path nix-daemon builds.
+
+  Either way, queueing only writes the paths to a spool directory, so it never blocks or fails a build or an activation. A systemd path unit then pushes the batch. Failed batches are retried every 30 minutes.
 
 ### 3. GitHub Actions
 

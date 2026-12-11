@@ -8,7 +8,8 @@
 }:
 
 let
-  system =
+  eval =
+    autoPush:
     (nixos {
       imports = [ self.nixosModules.default ];
       boot.loader.grub.enable = false;
@@ -21,11 +22,17 @@ let
         enable = true;
         url = "https://cache.example.com";
         publicKey = "cache.example.com-1:qGWR/JadhMLLjyWBeEn7ufqn5YasOy6sbnq22x+/rCk=";
-        autoPush.enable = true;
-        autoPush.extraArgs = [ "--logs" ];
+        autoPush = {
+          enable = true;
+          extraArgs = [ "--logs" ];
+        }
+        // autoPush;
         userTokenRefresh.enable = true;
       };
     }).config;
+
+  system = eval { };
+  allBuilds = eval { scope = "all-builds"; };
 
   check = cond: msg: if cond then true else throw "module test failed: ${msg}";
   settings = system.nix.settings;
@@ -43,7 +50,11 @@ assert check (lib.hasInfix "--key /var/lib/cf-nix-cache/ssh_host_ed25519_key" lo
 assert check (system.systemd.services.cf-nix-cache-keygen.unitConfig.ConditionPathExists == "!/var/lib/cf-nix-cache/ssh_host_ed25519_key") "keygen unit";
 assert check (lib.elem "cf-nix-cache-keygen.service" system.systemd.services.cf-nix-cache-login.after) "login must run after keygen";
 assert check (!lib.elem "multi-user.target" system.systemd.services.cf-nix-cache-login.wantedBy) "login must be started by its timer only";
-assert check (settings ? post-build-hook) "post-build-hook missing";
+assert check (!(settings ? post-build-hook)) "default scope must not push every build";
+assert check (lib.hasInfix "$systemConfig" system.system.activationScripts.cf-nix-cache-push.text) "default scope must queue the activated system";
+assert check (allBuilds.nix.settings ? post-build-hook) "all-builds scope needs the post-build-hook";
+assert check (!(allBuilds.system.activationScripts ? cf-nix-cache-push)) "all-builds scope must not queue the system";
+assert check (allBuilds.systemd.paths.cf-nix-cache-push.pathConfig.DirectoryNotEmpty == "/var/lib/cf-nix-cache/queue") "all-builds push path unit";
 assert check (system.systemd.paths.cf-nix-cache-push.pathConfig.DirectoryNotEmpty == "/var/lib/cf-nix-cache/queue") "push path unit";
 assert check (system.systemd.timers.cf-nix-cache-login.timerConfig.Persistent) "login timer not persistent";
 assert check (lib.hasInfix "--refresh-within 43200" system.systemd.user.services.cf-nix-cache-token.serviceConfig.ExecStart) "user refresh";

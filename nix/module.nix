@@ -40,16 +40,22 @@ let
     cfg.url
   ];
 
+  # Atomically drops `paths` (shell words) into the spool directory the push service watches.
+  # Never fails: callers (nix-daemon, activation) must not be affected by the cache.
+  enqueue = paths: ''
+    {
+      tmp="$(${pkgs.coreutils}/bin/mktemp ${queueDir}/.incoming.XXXXXX)" &&
+      printf '%s\n' ${paths} > "$tmp" &&
+      ${pkgs.coreutils}/bin/mv "$tmp" "${queueDir}/$(${pkgs.coreutils}/bin/date +%s%N)-$$"
+    } 2>/dev/null || true
+  '';
+
   # Runs inside nix-daemon after every build. It must never fail or block the build,
   # so it only drops the output paths into a spool directory.
   postBuildHook = pkgs.writeShellScript "cf-nix-cache-post-build-hook" ''
     set -f
     [ -n "''${OUT_PATHS:-}" ] || exit 0
-    {
-      tmp="$(${pkgs.coreutils}/bin/mktemp ${queueDir}/.incoming.XXXXXX)" &&
-      printf '%s\n' $OUT_PATHS > "$tmp" &&
-      ${pkgs.coreutils}/bin/mv "$tmp" "${queueDir}/$(${pkgs.coreutils}/bin/date +%s%N)-$$"
-    } 2>/dev/null || true
+    ${enqueue "$OUT_PATHS"}
     exit 0
   '';
 
@@ -147,9 +153,22 @@ in
 
     autoPush = {
       enable = mkEnableOption ''
-        pushing every locally built path to the cache (via a post-build-hook spool;
-        requires the host key to be enrolled with the `push` role)
+        pushing locally built paths to the cache in the background, signed with the host key
+        (requires the host key to be enrolled with the `push` role); see `autoPush.scope`
       '';
+      scope = mkOption {
+        type = types.enum [
+          "system"
+          "all-builds"
+        ];
+        default = "system";
+        description = ''
+          What gets pushed. `system`: the closure of each NixOS system that is activated
+          (on switch/test and at boot), so dev shells and other ad-hoc builds stay local.
+          `all-builds`: every path nix-daemon builds, via a post-build-hook.
+          Either way, paths available upstream or already cached are skipped.
+        '';
+      };
       extraArgs = mkOption {
         type = types.listOf types.str;
         default = [ ];
@@ -251,9 +270,20 @@ in
       };
     }
 
-    (mkIf cfg.autoPush.enable {
+    (mkIf (cfg.autoPush.enable && cfg.autoPush.scope == "all-builds") {
       nix.settings.post-build-hook = postBuildHook;
+    })
 
+    # Activation runs on switch/test and at every boot. Re-queueing an already cached system
+    # costs one /missing call, which also counts as a use for GC.
+    (mkIf (cfg.autoPush.enable && cfg.autoPush.scope == "system") {
+      system.activationScripts.cf-nix-cache-push.text = ''
+        ${pkgs.coreutils}/bin/mkdir -p -m 0700 ${queueDir} 2>/dev/null || true
+        ${enqueue "\"$systemConfig\""}
+      '';
+    })
+
+    (mkIf cfg.autoPush.enable {
       systemd.tmpfiles.rules = [
         "d ${queueDir} 0700 root root -"
         "d ${retryDir} 0700 root root -"
