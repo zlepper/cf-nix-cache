@@ -57,5 +57,7 @@ assert check (!(allBuilds.system.activationScripts ? cf-nix-cache-push)) "all-bu
 assert check (allBuilds.systemd.paths.cf-nix-cache-push.pathConfig.DirectoryNotEmpty == "/var/lib/cf-nix-cache/queue") "all-builds push path unit";
 assert check (system.systemd.paths.cf-nix-cache-push.pathConfig.DirectoryNotEmpty == "/var/lib/cf-nix-cache/queue") "push path unit";
 assert check (system.systemd.timers.cf-nix-cache-login.timerConfig.Persistent) "login timer not persistent";
+assert check (system.systemd.timers.cf-nix-cache-login.timerConfig.OnCalendar == "*-*-* 00/12:00:00") "login timer must follow the wall clock";
+assert check (!(system.systemd.timers.cf-nix-cache-login.timerConfig ? OnUnitActiveSec)) "login timer must not count only time awake";
 assert check (lib.hasInfix "--refresh-within 43200" system.systemd.user.services.cf-nix-cache-token.serviceConfig.ExecStart) "user refresh";
 runCommand "cf-nix-cache-module-test" { } "touch $out"

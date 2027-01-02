@@ -88,6 +88,13 @@ let
   '';
 in
 {
+  imports = [
+    (lib.mkRemovedOptionModule [ "services" "cf-nix-cache" "refreshInterval" ] ''
+      Use services.cf-nix-cache.refreshSchedule, a systemd calendar expression (e.g. "*-*-* 00/6:00:00").
+      The old interval counted only time awake, so a machine that was mostly suspended let its token expire.
+    '')
+  ];
+
   options.services.cf-nix-cache = {
     enable = mkEnableOption "the cf-nix-cache binary cache as a substituter";
 
@@ -145,10 +152,15 @@ in
       '';
     };
 
-    refreshInterval = mkOption {
+    refreshSchedule = mkOption {
       type = types.str;
-      default = "12h";
-      description = "How often to refresh the read token (tokens are valid for 7 days by default).";
+      default = "*-*-* 00/12:00:00";
+      example = "hourly";
+      description = ''
+        When to refresh the read token, as a systemd calendar expression (see systemd.time(7)).
+        Tokens are valid for 7 days by default. The schedule follows the wall clock, so a run
+        missed while the machine was suspended or off happens on resume or at the next boot.
+      '';
     };
 
     autoPush = {
@@ -227,7 +239,7 @@ in
         '';
       };
 
-      # Started by its timer (immediately on boot/activation, then every refreshInterval)
+      # Started by its timer (at boot, then on refreshSchedule)
       # rather than by multi-user.target: a machine whose key is not enrolled yet, or that is
       # offline, must not make `nixos-rebuild switch` report a failed unit.
       # A failed refresh leaves the previous (still valid) token in place.
@@ -261,9 +273,12 @@ in
 
       systemd.timers.cf-nix-cache-login = {
         wantedBy = [ "timers.target" ];
+        # Wall-clock schedule, not OnUnitActiveSec: that counts only time awake, so a laptop
+        # that is mostly suspended went weeks between refreshes and its 7-day token expired.
+        # A calendar elapse missed during suspend fires on resume; Persistent covers power-off.
         timerConfig = {
           OnBootSec = "2min";
-          OnUnitActiveSec = cfg.refreshInterval;
+          OnCalendar = cfg.refreshSchedule;
           Persistent = true;
           RandomizedDelaySec = "10min";
         };
